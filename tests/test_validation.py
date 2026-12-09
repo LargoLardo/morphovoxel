@@ -330,3 +330,21 @@ def test_panel_aggregation_and_failed_or_short_protocols_are_explicit():
     )
     assert missing_body.metrics["material_accuracy"] == 0
     assert "material_accuracy_below_minimum" in missing_body.failure_reasons
+
+
+def test_seed_survival_counts_seeds_that_die_under_some_fire_sequences():
+    from morphovoxel.model_3d import NeuralCA3D
+    from morphovoxel.validation import ValidationCase, seed_survival
+
+    layout = StateLayout(4, 1)
+    case = ValidationCase("base", "neutral", TreeGenome(family="weeping"), EnvironmentSpec(), 71)
+    model = NeuralCA3D(layout.channels, 4, 0, fire_rate=.5)
+    survival = lambda **kwargs: seed_survival(model, [case], layout=layout, world_size=12, **kwargs)[0]
+    assert survival() == 1.
+    # Every fired update erases the lone seed cell, so it survives only while unfired.
+    torch.nn.init.zeros_(model.update[-1].weight)
+    with torch.no_grad():
+        model.update[-1].bias[layout.occupancy] = -1.
+    one_step = survival(steps=1)
+    assert 0 < one_step < 1 and survival(steps=1) == one_step
+    assert survival() == 0.

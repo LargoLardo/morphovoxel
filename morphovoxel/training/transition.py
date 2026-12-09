@@ -177,6 +177,25 @@ def retention_metrics(report) -> dict:
     }
 
 
+# Seed survival settings. Dead seeds cannot regrow, so retention allows no new deaths.
+SURVIVAL = {"trials": 64, "steps": 32}
+
+
+def survival_settings(validation_steps: int) -> dict:
+    """Growth past the validation horizon is never checked, so cap survival there."""
+    return {**SURVIVAL, "steps": min(SURVIVAL["steps"], validation_steps)}
+
+
+def survival_metrics(model, cases, **options) -> dict:
+    """Per retention group, the mean fraction of fresh seeds that survive early growth."""
+    from ..validation import seed_survival
+
+    groups = {}
+    for case, value in zip(cases, seed_survival(model, cases, **options)):
+        groups.setdefault(f"{case.genome.family}/{case.category}", []).append(value)
+    return {group: sum(values) / len(values) for group, values in groups.items()}
+
+
 def retention_failures(baseline: dict, current: dict, tolerance: float) -> list[str]:
     failures = []
     for group, original in baseline.items():
@@ -189,6 +208,10 @@ def retention_failures(baseline: dict, current: dict, tolerance: float) -> list[
                           else (original[metric] - candidate[metric]))
             if regression > tolerance:
                 failures.append(f"{group}: {metric} regressed by {regression:.4f}")
+        # Older baselines have no survival measurement and keep their earlier checks.
+        if "survival" in original and original["survival"] - candidate.get("survival", 0.) > 1e-9:
+            failures.append(f"{group}: seed survival fell from {original['survival']:.4f} "
+                            f"to {candidate.get('survival', 0.):.4f}")
     return failures
 
 
@@ -200,8 +223,9 @@ def inherit_retention(guard: dict, payload: dict, path) -> None:
     the combined baseline, so they no longer depend on those external files.
     """
     def comparable_settings(settings):
+        # Survival is an extra check; it doesn't change the shape metrics' meaning.
         return {key: value for key, value in settings.items()
-                if key not in {"panel", "tolerance", "retain_initialized_base"}}
+                if key not in {"panel", "tolerance", "retain_initialized_base", "survival"}}
 
     def group_cases(settings, group):
         return sorted(json.dumps({key: value for key, value in case.items() if key != "case_id"}, sort_keys=True)
@@ -224,6 +248,11 @@ def inherit_retention(guard: dict, payload: dict, path) -> None:
                              else max(metrics[name], old + tolerance_change))
                     changed |= value != metrics[name]
                     metrics[name] = value
+                if "survival" in metrics and "survival" in saved["baseline"][group] and (
+                        saved["settings"].get("survival") == guard["settings"].get("survival")):
+                    value = max(metrics["survival"], saved["baseline"][group]["survival"])
+                    changed |= value != metrics["survival"]
+                    metrics["survival"] = value
             if changed:
                 guard.setdefault("inherited_from", []).append(str(path))
         source = payload.get("config") or {}

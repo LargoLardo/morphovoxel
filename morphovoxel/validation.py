@@ -745,3 +745,43 @@ def validate_panel(
         if on_trial is not None:
             on_trial(index, len(cases), trial)
     return ValidationReport(tuple(trials), criteria, aggregation, low_percentile)
+
+
+def seed_survival(
+    model,
+    cases: Iterable[ValidationCase],
+    *,
+    layout: StateLayout,
+    world_size: int = 16,
+    seed_size: int = 1,
+    device: torch.device | str | None = None,
+    trials: int = 64,
+    steps: int = 32,
+) -> list[float]:
+    """Fraction of fresh seeds per case still alive after ``steps`` growth steps.
+
+    A seed that dies cannot regrow, and whether it dies depends on the random
+    update sequence, so one validation rollout per case can miss it. Each case
+    grows ``trials`` independent fire sequences in one no-gradient batch.
+    """
+    if trials < 1 or steps < 1:
+        raise ValueError("seed survival requires positive trials and steps")
+    run_device = _infer_device(model, device)
+    was_training = bool(model.training)
+    model.eval()
+    fractions = []
+    try:
+        with torch.inference_mode(), fork_rng(run_device):
+            for case in cases:
+                genome, context = _model_inputs(model, case, world_size, run_device)
+                state = seed_state(1, world_size, layout, dimensions=3, seed_size=seed_size,
+                                   random_seed=case.fire_seed, device=run_device).repeat_interleave(trials, 0)
+                torch.manual_seed(case.fire_seed)
+                state, _ = rollout(
+                    model, state, steps, None if genome is None else genome.expand(trials, -1),
+                    context=None if context is None else context.expand(trials, -1, -1, -1, -1),
+                )
+                fractions.append(float((state[:, layout.occupancy] > 0.1).flatten(1).any(1).float().mean()))
+    finally:
+        model.train(was_training)
+    return fractions

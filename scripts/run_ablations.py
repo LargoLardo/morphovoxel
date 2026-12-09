@@ -40,7 +40,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SPECIALIST = "runs/ABL_specialist/checkpoints/best.pt"
 SEEDS = (0, 1, 2)
 FAMILIES = ("branching", "conifer", "broad_canopy")
-METRICS = ("gene_response", "mean_iou", "worst_iou", "base_iou_style42", "max_state", "mean_drift",
+METRICS = ("dead_cases", "gene_response", "mean_iou", "worst_iou", "base_iou_style42", "max_state", "mean_drift",
            "retention_iou_start", "retention_iou_end", "edit_accuracy", "destination_iou", "source_iou")
 
 
@@ -121,6 +121,8 @@ def measure(run: Path) -> dict:
     final = [row for row in report["rows"] if row["steps"] == 1024]
     values = {key: report["summary"][key] for key in ("gene_response", "mean_iou", "worst_iou", "max_state", "mean_drift")}
     values["base_iou_style42"] = float(np.mean([row["iou"] for row in final if row["case"] == "base" and row["style"] == 42]))
+    # A dead seed never regrows; averages alone make a dead tree look like a weak one.
+    values["dead_cases"] = sum(row["volume"] == 0 and row["target_volume"] > 0 for row in final)
     baseline, retention = run / "metrics/retention_baseline.json", run / "metrics/retention_validation.csv"
     if baseline.is_file() and retention.is_file():
         groups = json.loads(baseline.read_text())["baseline"]
@@ -130,18 +132,27 @@ def measure(run: Path) -> dict:
     return values
 
 
-def paired_cases(left: list[Path], right: list[Path], field: str, *, base_only: bool = False) -> list[tuple[float, float]]:
-    """Match final benchmark cases by training seed, case, style and fire seed; one row per gene pair."""
+def paired_cases(left: list[Path], right: list[Path], field: str, *, base_only: bool = False,
+                 alive_only: bool = False) -> list[tuple[float, float]]:
+    """Match final benchmark cases by training seed, case, style and fire seed; one row per gene pair.
+
+    ``alive_only`` drops cases whose tree died in either run; a gene pair is dropped if either member died."""
     def keep(row):
         if row["steps"] != 1024 or row[field] is None or (base_only and row["case"] != "base"):
             return False
         # Both members of a gene pair carry the same response; count the pair once.
         return field != "gene_response" or float(row["case"].rsplit(":", 1)[-1]) < 0
+
+    def key(row):
+        case = row["case"].replace(":-", ":") if field == "gene_response" else row["case"]
+        return case, row["style"], row["fire_seed"]
+
     pairs = []
     for a, b in zip(left, right):
-        rows = [{(r["case"], r["style"], r["fire_seed"]): r[field] for r in json.loads((run / "benchmark.json").read_text())["rows"] if keep(r)}
-                for run in (a, b)]
-        pairs += [(rows[0][key], rows[1][key]) for key in sorted(rows[0].keys() & rows[1].keys())]
+        reports = [json.loads((run / "benchmark.json").read_text())["rows"] for run in (a, b)]
+        dead = {key(r) for rows in reports for r in rows if r["steps"] == 1024 and r["volume"] == 0 and r["target_volume"] > 0}
+        rows = [{key(r): r[field] for r in report if keep(r) and not (alive_only and key(r) in dead)} for report in reports]
+        pairs += [(rows[0][found], rows[1][found]) for found in sorted(rows[0].keys() & rows[1].keys())]
     return pairs
 
 
@@ -197,13 +208,17 @@ def summarize(out: Path, results: dict[str, dict]) -> None:
         seeds = sorted({name.rsplit("_s", 1)[1] for name in arms.get(left, [])} & {name.rsplit("_s", 1)[1] for name in arms.get(right, [])})
         if not seeds:
             continue
+        # Dead seeds score zero and swamp a comparison, so arms with deaths are also compared on living trees.
+        deaths = any(results[f"{arm}_s{s}"].get("dead_cases", 0) for arm in (left, right) for s in seeds)
         for field in fields:
-            pairs = paired_cases([out.parent / f"ABL_{left}_s{s}" for s in seeds], [out.parent / f"ABL_{right}_s{s}" for s in seeds],
-                                 field.split()[-1], base_only=field.startswith("base"))
-            if not pairs:
-                continue
-            mean, low, high = paired_bootstrap_interval(*zip(*pairs))
-            lines.append(f"- {left} − {right}, {field}: {mean:+.3f} [{low:+.3f}, {high:+.3f}] over {len(pairs)} cases, seeds {', '.join(seeds)}")
+            for alive_only in (False, True) if deaths else (False,):
+                pairs = paired_cases([out.parent / f"ABL_{left}_s{s}" for s in seeds], [out.parent / f"ABL_{right}_s{s}" for s in seeds],
+                                     field.split()[-1], base_only=field.startswith("base"), alive_only=alive_only)
+                if not pairs:
+                    continue
+                mean, low, high = paired_bootstrap_interval(*zip(*pairs))
+                label = f"{field}, both alive" if alive_only else field
+                lines.append(f"- {left} − {right}, {label}: {mean:+.3f} [{low:+.3f}, {high:+.3f}] over {len(pairs)} cases, seeds {', '.join(seeds)}")
     seeds = [name.rsplit("_s", 1)[1] for name in arms.get("live", [])]
     if seeds:
         pairs = edit_pairs([out.parent / f"ABL_live_s{s}" for s in seeds], [out.parent / f"ABL_pair_on_s{s}" for s in seeds])
@@ -226,7 +241,7 @@ def summarize(out: Path, results: dict[str, dict]) -> None:
     lines.append("\nPer seed, in seed order:\n")
     for arm, names in arms.items():
         values = {metric: [results[name][metric] for name in names if metric in results[name]]
-                  for metric in ("gene_response", "mean_iou", "base_iou_style42", "max_state", "edit_accuracy")}
+                  for metric in ("dead_cases", "gene_response", "mean_iou", "base_iou_style42", "max_state", "edit_accuracy")}
         lines.append(f"- {arm}: " + "; ".join(f"{metric} " + " / ".join(f"{value:.3f}" for value in found)
                                              for metric, found in values.items() if found))
     (out / "summary.md").write_text("\n".join(lines) + "\n")

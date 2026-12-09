@@ -28,7 +28,7 @@ from ..validation import VALIDATION_SCHEMA_VERSION, ValidationCase, ValidationCr
 from .losses import _distance_field, changed_voxel_loss, counterfactual_loss, morphology_loss, prepare_morphology_targets, seed_stability_loss
 from .family import curriculum_sampling_options, curriculum_values, family_style_seeds, gene_focus_weights, gene_condition_schedule, sample_counterfactual_family_data, sample_transition_destinations, validate_family_styles
 from .state_pool import StatePool
-from .transition import base_reference, family_pool, replay_recipe, replay_sampling_options, retention_panel, retention_metrics, retention_failures, inherit_retention, transition_rank
+from .transition import base_reference, family_pool, replay_recipe, replay_sampling_options, retention_panel, retention_metrics, retention_failures, inherit_retention, survival_metrics, survival_settings, transition_rank
 
 LOGGER = logging.getLogger(__name__)
 
@@ -734,12 +734,26 @@ def train(config: dict) -> Path:
                 "panel": [case.to_dict() for case in retention_cases],
                 **{key: value for key, value in retention_options.items() if key not in {"layout", "device", "criteria"}},
                 "criteria": retention_options["criteria"].to_dict(), "tolerance": tolerance,
+                "survival": survival_settings(validation_steps),
             }
             if config.get("retain_initialized_base", False):
                 retention_settings["retain_initialized_base"] = True
             guard = transition_state.get("retention")
+            if guard is not None and "survival" not in guard["settings"]:
+                retention_settings.pop("survival")  # Saved before seed survival was measured.
             if guard is not None and guard["settings"] != retention_settings:
                 raise ValueError("retention validation settings changed; use initialize_from_checkpoint for a new baseline")
+            survival_options = dict(layout=layout, world_size=size, seed_size=int(config.get("seed_size", 1)), device=device)
+
+            def measure_retention(cases, **kwargs):
+                metrics = retention_metrics(validate_panel(model, cases, **retention_options, **kwargs))
+                # Seed death follows the fire sequence more than the genome, so the
+                # base trees detect it; gene variants would multiply the cost.
+                bases = [case for case in cases if case.category == "neutral"]
+                if "survival" in retention_settings and bases:
+                    for group, value in survival_metrics(model, bases, **survival_options, **retention_settings["survival"]).items():
+                        metrics[group]["survival"] = value
+                return metrics
             if guard is None:
                 LOGGER.info("Measuring original growth before variation/edit training (%d retention cases)", len(retention_cases))
                 baseline = {}
@@ -747,17 +761,17 @@ def train(config: dict) -> Path:
                 neutral_cases = tuple(case for case in retention_cases if case.category == "neutral")
                 if config.get("retain_initialized_base", False):
                     LOGGER.info("Measuring base shape at initialization to protect fine-tuning gains")
-                    initialized_baseline = retention_metrics(validate_panel(model, neutral_cases, **retention_options))
+                    initialized_baseline = measure_retention(neutral_cases)
                 varied_cases = tuple(case for case in retention_cases if case.category == "variation")
                 if varied_cases:
-                    baseline.update(retention_metrics(validate_panel(model, varied_cases, **retention_options)))
+                    baseline.update(measure_retention(varied_cases))
                 current_weights = {key: value.detach().clone() for key, value in model.state_dict().items()}
                 try:
                     model.load_state_dict(transition_state["base_reference"]["model"])
-                    baseline.update(retention_metrics(validate_panel(
-                        model, neutral_cases, **retention_options,
+                    baseline.update(measure_retention(
+                        neutral_cases,
                         on_trial=lambda completed, total, trial: LOGGER.info("retention baseline case=%d/%d", completed, total),
-                    )))
+                    ))
                 finally:
                     model.load_state_dict(current_weights)
                 guard = {"settings": retention_settings, "baseline": baseline,
@@ -766,7 +780,9 @@ def train(config: dict) -> Path:
                 if initialized_baseline:
                     guard["initialized_baseline"] = initialized_baseline
                     for group, metrics in initialized_baseline.items():
-                        for metric in ("target_iou", "material_accuracy", "late_drift"):
+                        for metric in ("target_iou", "material_accuracy", "late_drift", "survival"):
+                            if metric not in metrics:
+                                continue
                             stricter = min if metric == "late_drift" else max
                             baseline[group][metric] = stricter(baseline[group][metric], metrics[metric])
                 if not restored and source_payload:
@@ -1178,12 +1194,12 @@ def train(config: dict) -> Path:
             promote = rank > best_rank
             if rehearsal_active:
                 LOGGER.info("Checking original growth retention step=%d", step + 1)
-                retained = retention_metrics(validate_panel(
-                    model, retention_cases, **retention_options,
+                retained = measure_retention(
+                    retention_cases,
                     on_trial=lambda completed, total, trial: LOGGER.info(
                         "retention validation step=%d case=%d/%d", step + 1, completed, total,
                     ),
-                ))
+                )
                 failures = retention_failures(guard["baseline"], retained, tolerance)
                 promote = not failures and rank > tuple(transition_state.get("best_rank", [-1., -1.]))
                 last_validation["retention"] = {

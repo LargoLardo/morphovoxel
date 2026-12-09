@@ -456,3 +456,55 @@ def test_target_or_validation_upgrade_remeasures_retention_and_archives_stale_be
     torch.testing.assert_close(updated["transition_state"]["base_reference"], state["base_reference"])
     assert len(list(path.parent.glob(f"best_before_{upgrade}_1_*.pt"))) == 1
     assert torch.load(path.parent / "best.pt", weights_only=False)["step"] == 2
+
+
+def test_retention_rejects_new_seed_deaths_but_keeps_legacy_baselines():
+    from morphovoxel.training.transition import retention_failures
+
+    healthy = dict(target_iou=.95, material_accuracy=.95, late_drift=0., finite_state=1.)
+    baseline = {"branching/neutral": dict(healthy, survival=1.)}
+    # One dead seed in 64 leaves averaged shape metrics intact but still fails.
+    current = {"branching/neutral": dict(healthy, survival=63 / 64)}
+    assert retention_failures(baseline, current, .05) == [
+        "branching/neutral: seed survival fell from 1.0000 to 0.9844"]
+    assert retention_failures(baseline, {"branching/neutral": dict(healthy, survival=1.)}, .05) == []
+    # Baselines saved before survival was measured keep only their earlier checks.
+    assert retention_failures({"branching/neutral": healthy}, current, .05) == []
+
+
+def test_guard_records_base_seed_survival_and_resumes_older_guards(tmp_path, monkeypatch):
+    from morphovoxel.validation import ValidationReport, ValidationTrial
+
+    def validation(model, panel, **kwargs):
+        return ValidationReport(tuple(ValidationTrial(
+            case, 1, 1, True, False, 0., (), dict(target_iou=.9, material_accuracy=.9, late_drift=0., finite_state=1.), {},
+        ) for case in panel))
+    monkeypatch.setattr(trainer, "validate_panel", validation)
+    survival = iter((1., 1., .5))  # Baseline, a healthy validation, then half the seeds die.
+    def survival_metrics(model, cases, **kwargs):
+        value = next(survival)
+        return {f"{case.genome.family}/{case.category}": value for case in cases}
+    monkeypatch.setattr(trainer, "survival_metrics", survival_metrics)
+    config = dict(run_name="survival", runs_root=str(tmp_path), model_kind="tree_family", family_curriculum="variation",
+                  device="cpu", world_size=12, batch_size=2, materials=4, hidden_channels=1, model_width=4,
+                  fire_rate=1, iterations=2, rollout_steps=1, persistence_steps=1, validation_steps=1,
+                  validation_recovery_steps=1, validation_every=1, validation_fire_seeds=[71], family_style_seeds=[0])
+    run = trainer.train(config)
+    latest = run / "checkpoints/latest.pt"
+    payload = torch.load(latest, weights_only=False)
+    guard = payload["transition_state"]["retention"]
+    assert guard["settings"]["survival"] == {"trials": 64, "steps": 1}
+    assert {group: values["survival"] for group, values in guard["baseline"].items()} == {
+        f"{family}/neutral": 1. for family in ("branching", "conifer", "broad_canopy", "weeping")}
+    rows = pd.read_csv(run / "metrics/retention_validation.csv")
+    assert rows[rows.step == 1].eligible.all()
+    assert not rows[rows.step == 2].eligible.any()
+    assert rows[rows.step == 2].failure_reasons.str.contains("seed survival").all()
+    # A guard saved before survival existed resumes without it rather than failing.
+    del guard["settings"]["survival"]
+    for values in guard["baseline"].values():
+        del values["survival"]
+    torch.save(payload, latest)
+    monkeypatch.setattr(trainer, "survival_metrics", lambda *a, **k: pytest.fail("legacy guard measured survival"))
+    trainer.train({**config, "resume": str(latest), "iterations": 1})
+    assert torch.load(latest, weights_only=False)["transition_state"]["retention"] == guard
