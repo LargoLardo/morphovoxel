@@ -11,7 +11,7 @@ version 4), then starts every arm from its best.pt with configs/tree_family.yaml
   <family>_pair_on/off pair_on/pair_off for branching, conifer and broad_canopy, each from its
                        own retrained specialist, seeds 0-2 (seed-major order)
 
-Each final latest.pt is scored on the fixed benchmark (morphovoxel.research_eval).
+Each final latest.pt is scored on the fixed benchmark (morphovoxel.benchmark).
 Live runs and their pair_on sources are also scored on the 32 weeping cases of the
 gene-transition validation panel. Finished steps are skipped; an interrupted run
 resumes from its latest checkpoint. Writes runs/ABLATIONS/summary.md and results.json
@@ -92,8 +92,8 @@ def train(run: Path, config: dict, configs: Path) -> None:
 def benchmark(run: Path) -> dict:
     path = run / "benchmark.json"
     if not path.is_file():
-        subprocess.run([sys.executable, "-m", "morphovoxel.autoresearch", "--config", "configs/weeping_autoresearch.yaml",
-                        "--evaluate", str(run / "checkpoints/latest.pt"), "--output", str(path)], cwd=ROOT, check=True)
+        subprocess.run([sys.executable, "-m", "morphovoxel.benchmark", str(run / "checkpoints/latest.pt"),
+                        "--output", str(path)], cwd=ROOT, check=True)
     return json.loads(path.read_text())
 
 

@@ -25,26 +25,22 @@ from morphovoxel.utils import steps_per_second, write_live_preview
 from morphovoxel.validation import ValidationCase, ValidationCriteria, ValidationReport, ValidationTrial
 
 
-def test_autoresearch_has_separate_presets_and_saved_handoff(tmp_path):
-    run = tmp_path / "runs" / "weeping_research"
+def test_fine_tune_preset_is_part_of_the_family_stage(tmp_path):
+    run = tmp_path / "runs" / "fine_tuned"
     run.mkdir(parents=True)
-    (run / "config.yaml").write_text("dashboard_preset: weeping_autoresearch.yaml\n")
-    (run / "research.json").write_text(json.dumps({"status": "awaiting_hypothesis", "incumbent": "candidate.pt"}))
-    saved = build_state(tmp_path)["runs"][0]
-    assert saved["kind"] == "research"
-    assert saved["research"]["incumbent"] == "candidate.pt"
-    assert CONFIGS["weeping_autoresearch.yaml"][3] == "morphovoxel.autoresearch"
-    assert CONFIGS["tree_family_finetune.yaml"][0] == "research"
-    assert 'data-page="research"' in HTML
+    (run / "config.yaml").write_text("dashboard_preset: tree_family_finetune.yaml\nmodel_kind: tree_gene\n")
+    assert build_state(tmp_path)["runs"][0]["kind"] == "family"
+    assert CONFIGS["tree_family_finetune.yaml"][0] == "family"
+    assert all(kind != "research" for kind, *_ in CONFIGS.values())
+    assert 'data-page="research"' not in HTML
     node = shutil.which("node")
     if node:
         match = next(line for line in HTML.splitlines() if line.startswith("function matchesArea("))
         subprocess.run([node, "-e", "const assert=require('node:assert/strict');let kind='family';" + match + """
-assert.equal(matchesArea({name:'tree_family_finetune.yaml',content:'',kind:'research'}),false);
-kind='research';
-assert.equal(matchesArea({name:'tree_family_finetune.yaml',content:'',kind:'research'}),true);
-assert.equal(matchesArea({name:'weeping_autoresearch.yaml',content:'',kind:'research'}),true);
-assert.equal(matchesArea({name:'tree_family.yaml',content:'',kind:'family'}),false);
+assert.equal(matchesArea({name:'tree_family_finetune.yaml',content:'',kind:'family'}),true);
+assert.equal(matchesArea({name:'tree_family.yaml',content:'',kind:'family'}),true);
+kind='specialist';
+assert.equal(matchesArea({name:'tree_family_finetune.yaml',content:'',kind:'family'}),false);
 """], check=True)
 
 
@@ -591,24 +587,6 @@ def test_job_training_stats_work_without_previews_and_survive_log_tail_truncatio
     assert progress["average_loss"] == pytest.approx(2.01)
     assert progress["completed_iterations"] == 281
     assert progress["iterations_per_second"] > 0
-
-
-def test_research_progress_uses_current_trial_loss_and_preview(tmp_path):
-    from types import SimpleNamespace
-    log = tmp_path / "job.log"
-    log.write_text("RESEARCH trial=first\nINFO step=1 loss=90\nRESEARCH trial=second\nINFO step=1 loss=2\n")
-    campaign = tmp_path / "research"
-    campaign.mkdir()
-    (campaign / "research.json").write_text(json.dumps({"trials": [{"config": {"run_name": "research_02"}}]}))
-    preview = tmp_path / "research_02/visualizations/live.png"
-    preview.parent.mkdir(parents=True)
-    preview.write_bytes(b"image")
-    job = dict(id="test", config="weeping_autoresearch.yaml", run_name="research", command="research", started="now",
-               process=SimpleNamespace(poll=lambda: None), log_path=log, runs_root=tmp_path)
-    view = _job_view(job)
-    assert view["progress"]["average_loss"] == 2
-    assert view["progress"]["completed_iterations"] == 1
-    assert "research_02/visualizations/live.png" in view["live"]["url"]
 
 
 def test_pause_clears_rate_window_without_losing_loss_history(tmp_path, monkeypatch):

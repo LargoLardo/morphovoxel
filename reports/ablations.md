@@ -6,7 +6,7 @@ Snapshot of `runs/ABLATIONS/summary.md`, written by
 findings are in the [README](../README.md#results).
 
 - Every arm is trained with three seeds (the `magnitude_*` arms with one) and scored on the
-  fixed benchmark in `morphovoxel/research_eval.py`: 140 growths of 1,024 steps per checkpoint.
+  fixed benchmark in [`morphovoxel/benchmark.py`](../morphovoxel/benchmark.py): 140 growths of 1,024 steps per checkpoint.
 - Table cells are mean ± standard deviation across training seeds.
 - `dead_cases` counts benchmark growths that ended with no voxels although the target has
   some. A dead seed never regrows, so it scores zero on every metric. Comparisons

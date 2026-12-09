@@ -1,8 +1,12 @@
-"""Fixed 16³ single-tree benchmark for any family; independent of training loss/ranking."""
+"""Fixed 16³ single-tree benchmark for any family; independent of training loss.
+
+    .venv/bin/python -m morphovoxel.benchmark runs/<run>/checkpoints/latest.pt --output runs/<run>/benchmark.json
+"""
 from __future__ import annotations
 
-import hashlib
+import argparse
 from dataclasses import replace
+import json
 from pathlib import Path
 
 import numpy as np
@@ -24,11 +28,6 @@ PROTOCOL = {"version": 1, "world_size": 16, "target_version": TREE_TARGET_VERSIO
             "horizons": [128, 256, 512, 1024], "live_steps": 1024,
             "min_base_iou": .9, "min_iou": .7, "min_material": .9,
             "max_drift": .05, "state_limit": 4., "retention_tolerance": .05}
-
-
-def file_hash(path: Path) -> str:
-    with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def _panel(base):
@@ -71,8 +70,6 @@ def summarize(rows: list[dict]) -> dict:
             reasons.append(reason)
     return dict(mean_iou=mean_iou, worst_iou=worst_iou, max_state=max_state,
                 occupancy_violation=violation, mean_drift=drift, finite=finite, gene_response=response,
-                score=.65 * mean_iou + .25 * worst_iou + .1 * response - .1 * drift
-                      - .02 * max(0., max_state - 4.) - .5 * violation,
                 fresh_passed=not reasons, failures=reasons)
 
 
@@ -83,7 +80,7 @@ def evaluate(checkpoint: str | Path, *, device: str = "auto", confirmation: bool
     if session.shape != (16, 16, 16) or session.model_kind != "tree_gene":
         raise ValueError("the benchmark requires a 16³ single-tree gene checkpoint")
     rows = []
-    # Confirmation is a separate panel, never used to pick research winners.
+    # Held-out confirmation seeds; consult them only for a final claim, never to choose between models.
     seeds = [381907, 912443] if confirmation else PROTOCOL["fire_seeds"]
     with torch.inference_mode(), fork_rng(session.device):
         for style in PROTOCOL["styles"]:
@@ -159,36 +156,22 @@ def evaluate(checkpoint: str | Path, *, device: str = "auto", confirmation: bool
     return result
 
 
-def compare(candidate: dict, incumbent: dict, anchor: dict, *, retention_eligible: bool) -> dict:
-    """Protect every base/variant case against both parent and immutable anchor."""
-    if any(report["protocol"] != PROTOCOL or report.get("confirmation") for report in (candidate, incumbent, anchor)):
-        raise ValueError("incompatible benchmark panels")
-    reasons = []
-    if not retention_eligible:
-        reasons.append("training_base_retention_failed")
-    summary = candidate["summary"]
-    if not summary["finite"]:
-        reasons.append("nonfinite")
-    def indexed(report):
-        return {(r["case"], r["style"], r["fire_seed"], r["steps"]): r for r in report["rows"]}
-    proposed = indexed(candidate)
-    for label, report in (("incumbent", incumbent), ("anchor", anchor)):
-        reference = indexed(report)
-        if proposed.keys() != reference.keys():
-            raise ValueError("benchmark case coverage changed")
-        for key, old in reference.items():
-            new = proposed[key]
-            if key[-1] != 1024:
-                continue
-            if any(new[field] < old[field] - .05 for field in ("iou", "material", "connected")) or new["late_drift"] > old["late_drift"] + .05:
-                reasons.append(f"{label}_regression:{key[0]}:style{key[1]}:seed{key[2]}")
-            if old.get("gene_response") is not None and (new.get("gene_response") is None or new["gene_response"] < old["gene_response"] - .05):
-                reasons.append(f"{label}_gene_response_worse:{key[0]}:style{key[1]}:seed{key[2]}")
-        if summary["max_state"] > report["summary"]["max_state"] + .05:
-            reasons.append(f"{label}_state_worse")
-        if summary["occupancy_violation"] > report["summary"]["occupancy_violation"] + .001:
-            reasons.append(f"{label}_occupancy_worse")
-    if summary["score"] < incumbent["summary"]["score"] + .002:
-        reasons.append("no_meaningful_improvement")
-    return dict(keep=not reasons, reasons=reasons, score=summary["score"],
-                delta=summary["score"] - incumbent["summary"]["score"])
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("checkpoint")
+    parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--device", default="auto")
+    parser.add_argument("--confirmation", action="store_true", help="score the held-out confirmation seeds")
+    args = parser.parse_args()
+    torch.set_num_threads(4)
+    report = evaluate(args.checkpoint, device=args.device, confirmation=args.confirmation)
+    # Write atomically: callers such as run_ablations.py treat an existing report as finished.
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    temporary = args.output.with_suffix(".tmp")
+    temporary.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    temporary.replace(args.output)
+    print(json.dumps(report["summary"], indent=2))
+
+
+if __name__ == "__main__":
+    main()

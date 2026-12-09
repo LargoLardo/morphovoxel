@@ -35,7 +35,7 @@ regrow.
 
 Each weeping arm starts from the same specialist (8,000 updates from scratch) and trains for
 another 8,000 updates with three training seeds; `live` continues from each `pair_on` checkpoint. Each final checkpoint is scored
-on the fixed research benchmark: 140 growths of 1,024 steps each, covering the base tree,
+on the fixed benchmark: 140 growths of 1,024 steps each, covering the base tree,
 each of the eight shape genes at −1, −0.5, +0.5 and +1, and two combined edits, across two
 styles and two random seeds. Values are means over the three seeds. Intervals are paired
 bootstrap 95% intervals over benchmark cases and seeds.
@@ -83,8 +83,9 @@ fresh seeds and rejects checkpoints under which more of them die.
 
 ### Where it stands
 
-The weeping prototype passes when every gate below holds on two confirmation seeds and
-survives a visual check ([AUTORESEARCH.md](AUTORESEARCH.md)).
+The weeping prototype passes when every gate below holds, on the benchmark's seeds and again
+on its held-out confirmation seeds, and the grown and edited trees also pass a visual check.
+The gates are defined in [`morphovoxel/benchmark.py`](morphovoxel/benchmark.py).
 
 Each shape gate must hold in every benchmark case, not just on average. Only the base tree
 passes so far. These are the `pair_on` checkpoints, over all three seeds:
@@ -101,7 +102,6 @@ passes so far. These are the `pair_on` checkpoints, over all three seeds:
 | Live-edit accuracy | ≥ .70 | .446 (`live`: .567) | | ❌ |
 
 Full tables, per-seed values and per-gene gains: [reports/ablations.md](reports/ablations.md).
-The autoresearch loop's trials so far: [reports/weeping_autoresearch.md](reports/weeping_autoresearch.md).
 
 ## Quick start
 
@@ -120,7 +120,7 @@ On Windows, use `.venv\Scripts\python` and backslashes in paths. Run all command
 
 ## Dashboard
 
-The dashboard launches training presets, follows logs and live previews, and opens checkpoints in an interactive 3D viewer where you can place seeds, play or step growth, and erase parts of the tree. The Tree Genome Lab edits genes and environments, validates candidates, and admits them to the Variant Archive. The Autoresearch tab runs bounded experiment campaigns.
+The dashboard launches training presets, follows logs and live previews, and opens checkpoints in an interactive 3D viewer where you can place seeds, play or step growth, and erase parts of the tree. The Tree Genome Lab edits genes and environments, validates candidates, and admits them to the Variant Archive.
 
 - Every active job has Pause, Resume and Stop. Pause keeps the process in memory; it is not a checkpoint, so shutting down still requires resuming from one.
 - On macOS and Linux, restarting the dashboard reconnects running and paused jobs.
@@ -188,16 +188,16 @@ The input checkpoint sets the scope: a specialist trains only its tree type, and
 - target IoU and material accuracy; damage recovery;
 - `gene_response_accuracy`: accuracy on exactly the voxels that should change between paired genomes.
 
-**Fixed research benchmark.** It scores any 16³ single-tree gene checkpoint on 140 rollouts of 1,024 steps each: the base tree, 8 genes at four values and 2 combined edits, across two styles and two random seeds.
+**Fixed benchmark.** It scores any 16³ single-tree gene checkpoint on 140 rollouts of 1,024 steps each: the base tree, 8 genes at four values and 2 combined edits, across two styles and two random seeds.
 
 ```sh
-.venv/bin/python -m morphovoxel.autoresearch --config configs/weeping_autoresearch.yaml \
-  --evaluate runs/<run>/checkpoints/latest.pt --output runs/<run>/benchmark.json
+.venv/bin/python -m morphovoxel.benchmark runs/<run>/checkpoints/latest.pt --output runs/<run>/benchmark.json
 ```
+
+Add `--confirmation` to score the held-out confirmation seeds instead. Use them only for a final claim, never to choose between models.
 
 - `scripts/run_ablations.py` trains and scores the ablation study one run at a time, resuming where it stopped. It writes `runs/ABLATIONS/summary.md` with paired bootstrap confidence intervals and a count of dead seeds. For arms with dead seeds, it also compares only the cases where both trees survived. [reports/ablations.md](reports/ablations.md) is a snapshot of that summary.
 - `scripts/render_growth.py runs/<run> out.png` renders a growth strip like the one at the top of this page.
-- [AUTORESEARCH.md](AUTORESEARCH.md) describes the gated autoresearch loop and its acceptance criteria.
 
 ## GPU guidance
 
