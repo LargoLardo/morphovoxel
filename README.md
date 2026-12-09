@@ -1,8 +1,108 @@
-# MorphoVoxel
+<h1 align="center">MorphoVoxel</h1>
 
-MorphoVoxel is a local workbench for training 3D neural cellular automata (NCAs) that grow voxel trees from a single cell. Every voxel runs the same small learned update rule on its 3×3×3 neighbourhood. A genome steers the shape: a tree family, 9 continuous genes such as height and canopy spread, and a style seed. Genes can also be edited on a fully grown tree to remodel it in place.
+<p align="center">
+  <a href="https://github.com/LargoLardo/voxel_lab/actions/workflows/tests.yml"><img alt="tests" src="https://img.shields.io/github/actions/workflow/status/LargoLardo/voxel_lab/tests.yml?branch=main&label=tests&logo=github"></a>
+  <img alt="python 3.11+" src="https://img.shields.io/badge/python-3.11%2B-orange?logo=python&logoColor=white">
+  <a href="https://pytorch.org"><img alt="PyTorch 2.2+" src="https://img.shields.io/badge/PyTorch-2.2%2B-EE4C2C?logo=pytorch&logoColor=white"></a>
+  <img alt="runs on CUDA, Apple Metal or CPU" src="https://img.shields.io/badge/runs%20on-CUDA%20%7C%20Apple%20Metal%20%7C%20CPU-blue">
+  <a href="#results"><img alt="base tree IoU 0.97" src="https://img.shields.io/badge/base%20tree%20IoU-0.97-brightgreen"></a>
+  <a href="#results"><img alt="gene response 0.37, goal 0.70" src="https://img.shields.io/badge/gene%20response-0.37%20%28goal%200.70%29-yellow"></a>
+</p>
 
-The workflow is to train one reliable single-tree specialist, expand it to genome-controlled variation, then optionally add live edits, damage recovery and environmental context.
+<p align="center">
+  <img src="docs/assets/growth.png" alt="A weeping tree growing from one voxel, shown at steps 0, 4, 8, 12, 16, 24 and 1,024" width="100%">
+  <br>
+  <sub>A weeping tree growing from a single cell. Trunk and roots are brown, branches tan, leaves green.</sub>
+</p>
+
+Can a tree grow from a single cell if every voxel follows the same small rule, and can a
+few genes decide what kind of tree it becomes?
+
+MorphoVoxel trains 3D neural cellular automata (NCAs) on a 16×16×16 grid. Each voxel sees
+only its 3×3×3 neighbourhood and runs the same small learned network, which adds an update
+to its own state. A genome steers the result: a tree family (branching, conifer, broad
+canopy or weeping), continuous genes such as height, canopy spread and branch angle, and a
+style seed. Genes can also be changed on a fully grown tree, which then remodels itself in
+place. A local dashboard trains models, shows growth live, and lets you edit genes on a
+tree in 3D.
+
+The short answer: the base weeping tree grows reliably and holds its shape (0.97 IoU after
+1,024 steps), but the genes only partly steer it. Trees get about 37% of the voxels a gene
+should change right, against a goal of 70%, so the weeping prototype has not yet passed its
+benchmark. In the other three families, some seeds die in their first few steps and never
+regrow.
+
+## Results
+
+Each weeping arm starts from the same specialist (8,000 updates from scratch) and trains for
+another 8,000 updates with three training seeds; `live` continues from each `pair_on` checkpoint. Each final checkpoint is scored
+on the fixed research benchmark: 140 growths of 1,024 steps each, covering the base tree,
+each of the eight shape genes at −1, −0.5, +0.5 and +1, and two combined edits, across two
+styles and two random seeds. Values are means over the three seeds. Intervals are paired
+bootstrap 95% intervals over benchmark cases and seeds.
+
+| Arm | What changes | Gene response | Mean shape IoU | Base IoU | Live-edit accuracy |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `pair_on` | the default recipe | .365 | .525 | .974 | .446 |
+| `pair_off` | no paired-gene loss | .223 | .544 | .960 | |
+| `voxel_weight` | the paired loss's voxel weighting, without comparing pairs | .376 | .536 | .957 | |
+| `rehearsal_off` | no base-rehearsal batches | .435 | .461 | .616 | |
+| `live` | `pair_on`, then trained on live gene edits | .400 | .491 | .978 | .567 |
+
+**The paired loss is what teaches the genes, and it works by weighting, not by comparison.**
+Training batches hold pairs of trees that differ in one gene, with extra loss on the voxels
+where their targets differ. This raises gene response by +0.142 [+0.119, +0.167] over
+`pair_off`, at a small cost in shape IoU (−0.019 [−0.025, −0.012]). The voxel weighting alone
+accounts for all of it: `voxel_weight` never compares the two members of a pair, yet beats
+`pair_off` by +0.153 [+0.130, +0.176], and `pair_on` does no better than it (−0.011 [−0.022,
+−0.000]). The gain is largest for genes that change few voxels (Spearman −0.90 between
+voxels changed and gain). Canopy spread, which changes 55 voxels, gains +0.35. Height, which
+changes 226, gains nothing.
+
+**Base rehearsal is what keeps the original tree.** Without the one-in-four batches that
+replay the original tree, gene response rises to .435, but the original tree falls from
+.974 to .616 IoU (`pair_on` − `rehearsal_off` on base cases of both styles: +0.221 [+0.139,
++0.300]).
+
+**Training on live edits improves live edits, but not enough yet.** Gene edits made to a
+grown tree reach 56.7% accuracy after `live` training, up from 44.6% (+0.122 [+0.090,
++0.157] over 96 edits), and the base tree is unharmed. The goal is 70%.
+
+**The paired loss helps every family, once dead seeds are set aside.** Repeating
+`pair_on` against `pair_off` from each family's own specialist raises gene response for
+branching by +0.090 [+0.061, +0.118], conifer by +0.105 [+0.086, +0.122] and broad canopy
+by +0.141 [+0.118, +0.164], counting cases where both trees survived. Counting dead trees,
+conifer `pair_on` looks far worse (−0.228 IoU). That gap comes from two seeds in which 63
+and 68 of 140 growths died. Among trees that survived, the cost is −0.031 [−0.043, −0.019].
+
+**Seeds die, and averages hide it.** A seed that loses its last live voxel can never
+regrow. Deaths happen in the first few growth steps and depend on which cells the random
+update mask fires, so a check that grows each tree once can miss them. Branching runs lost
+11 to 84 of their 140 benchmark growths, in both arms. The ablation summary now counts
+dead cases separately. The trainer's retention guard now grows each base tree from 64
+fresh seeds and rejects checkpoints under which more of them die.
+
+### Where it stands
+
+The weeping prototype passes when every gate below holds on two confirmation seeds and
+survives a visual check ([AUTORESEARCH.md](AUTORESEARCH.md)).
+
+Each shape gate must hold in every benchmark case, not just on average. Only the base tree
+passes so far. These are the `pair_on` checkpoints, over all three seeds:
+
+| Gate | Needs | Mean | Worst case | |
+| --- | --- | ---: | ---: | :---: |
+| Original-style base IoU | ≥ .90 | .974 | .956 | ✅ |
+| Every other final shape IoU | ≥ .70 | .525 | .103 | ❌ |
+| Material accuracy | ≥ .90 | .926 | .105 | ❌ |
+| Largest connected fraction | ≥ .85 | .966 | .379 | ❌ |
+| Late drift (896 → 1,024 steps) | ≤ .05 | .005 | .246 | ❌ |
+| Peak state magnitude | ≤ 4 | 8.0 | 8.6 | ❌ |
+| Gene response | ≥ .70 | .365 | | ❌ |
+| Live-edit accuracy | ≥ .70 | .446 (`live`: .567) | | ❌ |
+
+Full tables, per-seed values and per-gene gains: [reports/ablations.md](reports/ablations.md).
+The autoresearch loop's trials so far: [reports/weeping_autoresearch.md](reports/weeping_autoresearch.md).
 
 ## Quick start
 
@@ -66,7 +166,7 @@ The input checkpoint sets the scope: a specialist trains only its tree type, and
 
 - **Paired one-gene examples.** Variation batches hold pairs that share style, environment, damage and random update mask, while exactly one gene differs. An extra loss on the voxels where the pair's targets differ, normalized per pair, makes genes with small visible effects count. `counterfactual_weight` sets its weight.
 - **Base rehearsal.** One variation batch in four replays the original tree from its own pool. Gene-transition batches split 25% live edits, 25% continued growth, 25% base rehearsal and 25% earlier variation.
-- **Retention guard.** The original tree is measured before training. `best.pt` is promoted only if every base and variation group stays within `transition_retention_tolerance: 0.05` of its starting IoU and material accuracy. Gene-transition candidates must also pass long live-edit sessions: grow for 512 steps, then set each gene to +1, then −1, then back to base, running 1,024 steps after each edit.
+- **Retention guard.** The original tree is measured before training. `best.pt` is promoted only if every base and variation group stays within `transition_retention_tolerance: 0.05` of its starting IoU and material accuracy. Each base tree is also grown from 64 fresh seeds for 32 steps, and no more of them may die than did at the start. Gene-transition candidates must also pass long live-edit sessions: grow for 512 steps, then set each gene to +1, then −1, then back to base, running 1,024 steps after each edit.
 - **Checkpoints.** `latest.pt` is saved every `validation_every` updates and at the end. `best.pt` may not exist if no candidate passes. Even when it exists, check that its validation report says `accepted: true` before treating it as stable.
 
 ## Useful settings
@@ -96,7 +196,8 @@ The input checkpoint sets the scope: a specialist trains only its tree type, and
   --evaluate runs/<run>/checkpoints/latest.pt --output runs/<run>/benchmark.json
 ```
 
-- `scripts/run_ablations.py` trains and scores the ablation study one run at a time, resuming where it stopped. It writes `runs/ABLATIONS/summary.md` with paired bootstrap confidence intervals.
+- `scripts/run_ablations.py` trains and scores the ablation study one run at a time, resuming where it stopped. It writes `runs/ABLATIONS/summary.md` with paired bootstrap confidence intervals and a count of dead seeds. For arms with dead seeds, it also compares only the cases where both trees survived. [reports/ablations.md](reports/ablations.md) is a snapshot of that summary.
+- `scripts/render_growth.py runs/<run> out.png` renders a growth strip like the one at the top of this page.
 - [AUTORESEARCH.md](AUTORESEARCH.md) describes the gated autoresearch loop and its acceptance criteria.
 
 ## GPU guidance
@@ -115,7 +216,7 @@ Each `runs/<name>/` directory holds:
 - validation results: `metrics/persistence_validation.csv`, `metrics/retention_baseline.json`, `metrics/retention_validation.csv`, `metrics/live_transition_*.json`;
 - rollouts, targets and visualizations.
 
-`runs/` is ignored by git, so copy checkpoints separately between machines.
+`runs/` is ignored by git, so copy checkpoints separately between machines. Results worth keeping go in `reports/`.
 
 ```sh
 .venv/bin/python -m morphovoxel.visualize --run-dir runs/<name>   # re-render growth.gif

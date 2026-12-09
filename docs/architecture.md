@@ -80,7 +80,7 @@ Family training keeps these items paired in every state-pool slot:
 
 Every family batch contains adjacent low/high pairs with the same seed, style, environment, and per-step fire mask while exactly one gene changes. The pool is stratified by family and gene and cycles through conditions, so an easy condition cannot continually evict a hard one. The gene range widens while the environment remains fixed. Continued states are compared directly with their own target after randomized persistence horizons. Dead pairs are reseeded together; mature pairs receive the same damage geometry only when a living remnant survives.
 
-`tree_regeneration.yaml` resumes the full-range family checkpoint and applies damage throughout its curriculum. `tree_environment.yaml` resumes that exact architecture, resets the pool to include light-tropism strata, and introduces randomized environments from the beginning. `resume` is appropriate only when all model dimensions match; specialist-to-family expansion uses `initialize_from_specialist` instead.
+`tree_regeneration.yaml` resumes the full-range family checkpoint and applies damage throughout its curriculum. `tree_environment.yaml` resumes that exact architecture, resets the pool to include light-tropism strata, and introduces randomized environments from the beginning. `resume` is appropriate only when all model dimensions match; specialist-to-family expansion uses `initialize_from_checkpoint` (or the older `initialize_from_specialist`) instead.
 
 ## Stability and checkpoint selection
 
@@ -127,30 +127,30 @@ Supplying light or neighbors to an untrained model does not make its response ad
 | `tree_environment.yaml` | Local-context family | Regeneration `best.pt` |
 | `smoke_tree_*.yaml` | Independent CPU plumbing checks | None; output is untrained |
 
-Run all full stages:
+Run all full stages (on Windows, use `.venv\Scripts\python` and backslashes):
 
-```powershell
-.venv\Scripts\python scripts\run_full_experiment.py --config configs\full_experiment.yaml
+```sh
+.venv/bin/python scripts/run_full_experiment.py --config configs/full_experiment.yaml
 ```
 
 For a first useful run, train only the prerequisite specialist:
 
-```powershell
-.venv\Scripts\python -m morphovoxel.train --config configs\tree_specialist.yaml
+```sh
+.venv/bin/python -m morphovoxel.train --config configs/tree_specialist.yaml
 ```
 
 Run only the independent smoke checks:
 
-```powershell
-.venv\Scripts\python -m morphovoxel.train --config configs\smoke_tree_specialist.yaml
-.venv\Scripts\python -m morphovoxel.train --config configs\smoke_tree_family.yaml
-.venv\Scripts\python -m morphovoxel.train --config configs\smoke_tree_regeneration.yaml
-.venv\Scripts\python -m morphovoxel.train --config configs\smoke_tree_environment.yaml
+```sh
+.venv/bin/python -m morphovoxel.train --config configs/smoke_tree_specialist.yaml
+.venv/bin/python -m morphovoxel.train --config configs/smoke_tree_family.yaml
+.venv/bin/python -m morphovoxel.train --config configs/smoke_tree_regeneration.yaml
+.venv/bin/python -m morphovoxel.train --config configs/smoke_tree_environment.yaml
 ```
 
 ## RTX 4050 Laptop GPU envelope
 
-The full tree presets deliberately begin with FP32, `world_size: 16`, `batch_size: 4`, eight hidden channels, and width 64. These are conservative starting settings for a 6 GB RTX 4050 Laptop GPU, not a guarantee for every driver or concurrently loaded application.
+The full tree presets deliberately begin with FP32, `world_size: 16`, `batch_size: 4` (8 for the family stage), eight hidden channels, and width 64. These are conservative starting settings for a 6 GB RTX 4050 Laptop GPU, not a guarantee for every driver or concurrently loaded application.
 
 The repository's focused CUDA probe used PyTorch 2.13.0+cu126 on an RTX 4050 with 5.997 GiB usable. The redesigned width-64 family model at batch 8 completed 48 growth + 32 persistence steps, structural/counterfactual losses, backward, clipping, and Adam in 1.059 seconds, peaking at 3088.5 MiB allocated / 3276.0 MiB reserved. Although a clean-process batch-4 probe completed 64 + 96 steps, allocator fragmentation made that horizon unreliable in the full regeneration process. The regeneration and environment presets therefore cap the retained differentiable horizon at 96 steps; long 512-step validation remains no-gradient. Those numbers establish a practical preset envelope, not end-to-end training duration, convergence, or morphology quality.
 
@@ -161,13 +161,14 @@ The repository's focused CUDA probe used PyTorch 2.13.0+cu126 on an RTX 4050 wit
 - Close other GPU-heavy applications and verify that PyTorch sees CUDA.
 - Enable mixed precision only after FP32 rollouts remain finite and bounded.
 
-The complete default chain performs 21,000 optimizer iterations before counting the cross-product of genomes, fire seeds, environments, and recovery trials. On an RTX 4050 laptop, treat it as a multi-hour job that may run overnight; cooling, power mode, driver state, and validation-panel size can matter more than nominal GPU model. The `16³` family stage uses batch 8; the longer regeneration/environment horizons use batch 4 to stay within 6 GB. Concurrent GPU applications can still cause an allocation failure. Smoke runs verify installation in seconds or minutes but cannot establish morphology quality.
+The complete default chain performs 25,000 optimizer iterations before counting the cross-product of genomes, fire seeds, environments, and recovery trials. On an RTX 4050 laptop, treat it as a multi-hour job that may run overnight; cooling, power mode, driver state, and validation-panel size can matter more than nominal GPU model. The `16³` family stage uses batch 8; the longer regeneration/environment horizons use batch 4 to stay within 6 GB. Concurrent GPU applications can still cause an allocation failure. Smoke runs verify installation in seconds or minutes but cannot establish morphology quality.
 
 ## Compatibility and current limits
 
 - Tree specialist, single-tree gene, and tree-family checkpoints remain viewable when their recorded dimensions match.
 - Old models without context receive no context or an explicit zero/default context path.
 - Checkpoint format, model kind, genome/environment schema versions, target generator version, training ranges, validation panel, and best persistence score are stored where applicable.
+- Procedural-tree target version 5 keeps thin trunks, branches, drooping stems and roots face-connected, so fractional coordinates can no longer cut a stem and let connectivity cleanup delete its foliage. Versions 3 and 4 remain weight-compatible; resuming them rebuilds targets and remeasures retention.
 - Procedural-tree target version 4 fixes wind targets to depend on the wind vector visible to the model. Version 3 weights remain loadable with tree-genome schema version 2; training resumes with a rebuilt pool, preserving model/optimizer state, and validation must be rerun. Earlier target/genome layouts remain incompatible.
 - Procedural tree targets are stylized voxel organisms, not botanical simulations.
 - Interpolation does not cross discrete topology families.
