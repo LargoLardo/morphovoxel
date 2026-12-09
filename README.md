@@ -6,7 +6,6 @@
   <a href="https://pytorch.org"><img alt="PyTorch 2.2+" src="https://img.shields.io/badge/PyTorch-2.2%2B-EE4C2C?logo=pytorch&logoColor=white"></a>
   <img alt="runs on CUDA, Apple Metal or CPU" src="https://img.shields.io/badge/runs%20on-CUDA%20%7C%20Apple%20Metal%20%7C%20CPU-blue">
   <a href="#results"><img alt="base tree IoU 0.97" src="https://img.shields.io/badge/base%20tree%20IoU-0.97-brightgreen"></a>
-  <a href="#results"><img alt="gene response 0.37, goal 0.70" src="https://img.shields.io/badge/gene%20response-0.37%20%28goal%200.70%29-yellow"></a>
 </p>
 
 <p align="center">
