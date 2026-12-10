@@ -119,6 +119,7 @@ def curriculum_values(step: int, iterations: int, config: dict) -> dict[str, flo
     """Use the selected Phase 2 schedule; preserve later stages' existing recipe."""
     mode = config.get("family_curriculum")
     stage = "variation"
+    basic_steps = 0
     if mode is not None:
         if mode not in {"full", "basics", "variation", "transition", "gene_transition"}:
             raise ValueError("family_curriculum must be full, basics, variation, transition, or gene_transition")
@@ -134,7 +135,15 @@ def curriculum_values(step: int, iterations: int, config: dict) -> dict[str, flo
             stage = "basics"
         elif mode == "full":
             step, iterations = step - basic_steps, iterations - basic_steps
-    progress = min(1.0, max(0.0, (step + 1) / max(1, iterations)))
+    # Optionally finish widening early, then train on the final mix for the
+    # last ``curriculum_hold_iterations`` updates (of the variation part of "full").
+    hold = config.get("curriculum_hold_iterations", 0)
+    if isinstance(hold, bool) or not isinstance(hold, int) or hold < 0:
+        raise ValueError("curriculum_hold_iterations must be a nonnegative integer")
+    ramp = iterations - (basic_steps if stage == "basics" else 0) - hold
+    if hold and ramp < 1:
+        raise ValueError("curriculum_hold_iterations must be smaller than the curriculum's iterations")
+    progress = min(1.0, max(0.0, (step + 1) / max(1, iterations - hold)))
     initial_span = float(config.get("initial_genome_span", 0.15))
     widen_fraction = float(config.get("genome_widen_fraction", 0.45))
     if not 0 < initial_span <= 1 or not 0 < widen_fraction <= 1:

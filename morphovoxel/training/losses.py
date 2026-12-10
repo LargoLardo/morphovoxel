@@ -27,6 +27,34 @@ def seed_stability_loss(model, state: torch.Tensor, steps: int, layout: StateLay
     return torch.stack(penalties).mean()
 
 
+class StateTrajectoryPenalty:
+    """Bounded-state penalty for every step of a rollout, not only its last state.
+
+    Pass an instance as ``rollout(..., observe=penalty)``. Each new state adds the
+    same squared excess over ``state_limit`` as the ``magnitude`` loss (mean plus
+    each organism's peak); ``value()`` is the mean over observed steps. It keeps a
+    running sum, not a list of states.
+    """
+
+    def __init__(self, state_limit: float = 4.):
+        if state_limit <= 0:
+            raise ValueError("state_limit must be positive")
+        self.state_limit = state_limit
+        self.total: torch.Tensor | None = None
+        self.steps = 0
+
+    def __call__(self, step: int, state: torch.Tensor) -> None:
+        excess = F.relu(state.abs() - self.state_limit).square().flatten(1)
+        value = excess.mean() + excess.amax(1).mean()
+        self.total = value if self.total is None else self.total + value
+        self.steps += 1
+
+    def value(self) -> torch.Tensor:
+        if self.total is None:
+            raise ValueError("no rollout steps were observed")
+        return self.total / self.steps
+
+
 def _soft_overlap(
     prediction: torch.Tensor, target: torch.Tensor, *, empty_normalizer: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -184,6 +212,12 @@ def morphology_loss(
     # Opt in independently of the mean penalty for controlled fine-tuning.
     if weights.get("occupancy_range_peak", 0.0):
         components["occupancy_range_peak"] = occupancy_excess.flatten(1).amax(1).mean()
+    if weights.get("relative_volume", 0.0):
+        # "volume" divides by the whole grid, so a tree 50% too large costs about
+        # (75 / 4096)^2. Relative to the target's own mass the same tree costs .25,
+        # which makes overgrowth as visible as a missing branch.
+        target_mass = target.flatten(1).sum(1).clamp_min(1)
+        components["relative_volume"] = ((prediction.flatten(1).sum(1) - target_mass) / target_mass).square().mean()
     # Ignore background in a fixed-shape loss instead of gathering occupied
     # voxels, which requires nonzero() and a GPU-to-CPU synchronization.
     components["material"] = F.cross_entropy(
@@ -191,7 +225,7 @@ def morphology_loss(
     ) / targets.foreground_count.sum().clamp_min(1)
     components.update(_shape_components(prediction, state[:, layout.material_slice], targets))
     structural = {
-        "soft_dice", "soft_iou", "distance", "height", "width", "volume", "centroid",
+        "soft_dice", "soft_iou", "distance", "height", "width", "volume", "relative_volume", "centroid",
         "trunk_dice", "branch_dice", "leaf_dice", "branch_distribution",
     }
     total = sum(weights.get(name, 0.0 if name in structural else 1.0) * value for name, value in components.items())

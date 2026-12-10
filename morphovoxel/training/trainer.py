@@ -25,7 +25,7 @@ from ..targets import make_tree_target
 from ..targets.targets_3d import TREE_TARGET_VERSION
 from ..utils import create_run_directory, metadata, steps_per_second, write_json, write_live_preview
 from ..validation import VALIDATION_SCHEMA_VERSION, ValidationCase, ValidationCriteria, build_candidate_panel, build_gene_response_panel, build_gene_transition_panel, build_transition_panel, build_validation_panel, validate_panel, validate_gene_transition_sessions
-from .losses import _distance_field, changed_voxel_loss, counterfactual_loss, morphology_loss, prepare_morphology_targets, seed_stability_loss
+from .losses import StateTrajectoryPenalty, _distance_field, changed_voxel_loss, counterfactual_loss, morphology_loss, prepare_morphology_targets, seed_stability_loss
 from .family import curriculum_sampling_options, curriculum_values, family_style_seeds, gene_focus_weights, gene_condition_schedule, sample_counterfactual_family_data, sample_transition_destinations, validate_family_styles
 from .state_pool import StatePool
 from .transition import base_reference, family_pool, replay_recipe, replay_sampling_options, retention_panel, retention_metrics, retention_failures, inherit_retention, survival_metrics, survival_settings, transition_rank
@@ -546,6 +546,11 @@ def train(config: dict) -> Path:
         raise ValueError("seed_stability_weight must be finite and nonnegative")
     if isinstance(seed_stability_steps, bool) or not isinstance(seed_stability_steps, int) or not 1 <= seed_stability_steps <= 16:
         raise ValueError("seed_stability_steps must be an integer within [1, 16]")
+    # The magnitude loss sees only the final growth and persistence states, so a
+    # spike in between (or in a fresh seed's first steps) is never penalized.
+    state_trajectory_weight = float(config.get("state_trajectory_weight", 0.))
+    if not np.isfinite(state_trajectory_weight) or state_trajectory_weight < 0:
+        raise ValueError("state_trajectory_weight must be finite and nonnegative")
     default_capture_every = max(1, int(maximum) // 12)
     capture_every = max(1, int(config.get("frame_every", default_capture_every)))
     live_preview = bool(config.get("live_preview", False))
@@ -573,6 +578,22 @@ def train(config: dict) -> Path:
         raise ValueError("minimum branch and leaf voxel counts must be non-negative")
     if phase_two:
         validate_family_styles(size, config, minimum_branch_voxels, minimum_leaf_voxels, families=trained_families)
+    # Base rehearsal replays the input checkpoint's bases: one style for a
+    # specialist. Optionally rehearse more fixed styles' bases too. Retention
+    # checks keep the original panel, so they stay comparable.
+    rehearsal_styles = config.get("base_rehearsal_style_seeds")
+    if rehearsal_styles is not None:
+        if not rehearsal_training or not base_rehearsal:
+            raise ValueError("base_rehearsal_style_seeds requires base rehearsal in a variation or transition curriculum")
+        rehearsal_styles = family_style_seeds({"family_style_seeds": rehearsal_styles})
+        validate_family_styles(size, {"family_style_seeds": list(rehearsal_styles)}, minimum_branch_voxels,
+                               minimum_leaf_voxels, families=trained_families)
+
+    def rehearsal_sampling_options(label: str) -> dict:
+        options = replay_sampling_options(recipe, neutral=label == "neutral")
+        if label == "neutral" and rehearsal_styles:
+            options["style_seeds"] = tuple(dict.fromkeys((*options["style_seeds"], *rehearsal_styles)))
+        return options
     if tree_conditioned and (batch % 2 or pool_size % 2):
         raise ValueError("tree-family counterfactual batch_size and pool_size must be even")
     if restored and restored.get("pool") and not bool(config.get("reset_pool_on_resume", False)):
@@ -628,7 +649,7 @@ def train(config: dict) -> Path:
                 data = sample_counterfactual_family_data(
                     replay_size // 2, size, seed + 30_000 + index,
                     active_gene_names=active_gene_names, families=trained_families,
-                    **replay_sampling_options(recipe, neutral=label == "neutral"),
+                    **rehearsal_sampling_options(label),
                     minimum_branch_voxels=minimum_branch_voxels,
                     minimum_leaf_voxels=minimum_leaf_voxels,
                 )
@@ -805,7 +826,7 @@ def train(config: dict) -> Path:
                              "environment_span": curriculum["environment_span"] if context_channels else 0.0,
                              **curriculum_sampling_options(curriculum, config)} if tree_conditioned else {})
         if batch_kind in replay_pools:
-            sampling_options = replay_sampling_options(recipe, neutral=batch_kind == "neutral")
+            sampling_options = rehearsal_sampling_options(batch_kind)
         elif rehearsal_training:
             sampling_options["neutral_genome"] = TreeGenome.from_dict(recipe.get("neutral_genome", {}))
         if active_pool and tree_conditioned:
@@ -967,8 +988,9 @@ def train(config: dict) -> Path:
             target.to(state), material, distance=distance,
         )
         preview_started = time.perf_counter() if preview_image and optimizer_update and (step + 1) % 10 == 0 else None
+        trajectory = StateTrajectoryPenalty(state_limit) if state_trajectory_weight else None
         final_state, _ = rollout(
-            model, state, steps, genomes, context=context, shared_fire_pairs=paired_rollout,
+            model, state, steps, genomes, context=context, shared_fire_pairs=paired_rollout, observe=trajectory,
         )
         loss, components = morphology_loss(
             final_state, target, material, layout, config.get("loss_weights"), state_limit=state_limit,
@@ -981,6 +1003,7 @@ def train(config: dict) -> Path:
         if persistence_steps:
             committed_state, _ = rollout(
                 model, final_state, persistence_steps, genomes, context=context, shared_fire_pairs=paired_rollout,
+                observe=trajectory,
             )
             persistence_loss, persistence_components = morphology_loss(
                 committed_state, target, material, layout, config.get("loss_weights"), state_limit=state_limit,
@@ -995,6 +1018,9 @@ def train(config: dict) -> Path:
                 loss = loss + float(config.get("persistence_weight", 1.0)) * float(
                     config.get("counterfactual_weight", 1.0)
                 ) * persistence_counterfactual
+        if trajectory is not None and trajectory.steps:
+            components["state_trajectory"] = trajectory.value()
+            loss = loss + state_trajectory_weight * components["state_trajectory"]
         if seed_stability_weight:
             # One current pair (or one neutral/specialist) keeps this independent
             # of pool age and cheap. No early target-shape supervision or pool writes.

@@ -207,6 +207,7 @@ Add `--confirmation` to score the held-out confirmation seeds instead. Use them 
 
 - `scripts/run_ablations.py` trains and scores the ablation study one run at a time, resuming where it stopped. It writes `runs/ABLATIONS/summary.md` with paired bootstrap confidence intervals and a count of dead seeds. For arms with dead seeds, it also compares only the cases where both trees survived. [reports/ablations.md](reports/ablations.md) is a snapshot of that summary.
 - `scripts/render_growth.py runs/<run> out.png` renders a growth strip like the one at the top of this page.
+- `scripts/run_v2.py` trains [`configs/tree_family_v2.yaml`](configs/tree_family_v2.yaml) once per tree family, then benchmarks each run. That config is the `pair_on` recipe plus four opt-in fixes aimed at the failing gates: a state penalty on every rollout step (`state_trajectory_weight`), base rehearsal across all fixed styles (`base_rehearsal_style_seeds`), an overgrowth loss relative to the target's size (`loss_weights.relative_volume`), and a longer stretch on the final curriculum mix (`curriculum_hold_iterations`). It has not been run yet. It cannot pass the occupancy gate, which needs a hard clamp in the model.
 
 ## GPU guidance
 

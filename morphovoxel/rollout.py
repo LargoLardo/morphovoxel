@@ -18,7 +18,14 @@ def rollout(
     on_step=None,
     context: torch.Tensor | Callable[[int, torch.Tensor], torch.Tensor] | None = None,
     shared_fire_pairs: bool = False,
+    observe: Callable[[int, torch.Tensor], None] | None = None,
 ):
+    """Run ``steps`` updates and return the final state and any captured frames.
+
+    ``on_step`` may change the genome or environment between steps, so it
+    disables the fixed-conditioning fast path. ``observe`` only reads each new
+    state (for example, to accumulate a differentiable penalty), so it does not.
+    """
     if steps < 0 or capture_every < 0:
         raise ValueError("steps and capture_every must be nonnegative")
     frames = [state.detach().cpu()] if capture_every else []
@@ -56,4 +63,6 @@ def rollout(
             frames.append(state.detach().cpu())
         if on_step:
             on_step(step + 1, state)
+        if observe:
+            observe(step + 1, state)
     return state, frames
