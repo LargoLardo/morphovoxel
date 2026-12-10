@@ -23,7 +23,8 @@ to its own state. A genome steers the result: a tree family (branching, conifer,
 canopy or weeping), continuous genes such as height, canopy spread and branch angle, and a
 style seed. Genes can also be changed on a fully grown tree, which then remodels itself in
 place. A local dashboard trains models, shows growth live, and lets you edit genes on a
-tree in 3D.
+tree in 3D. A static [web app](#web-app) lets anyone grow the trained trees in their
+browser, on their own GPU.
 
 The short answer: the base weeping tree grows reliably and holds its shape (0.97 IoU after
 1,024 steps), but the genes only partly steer it. Trees get about 37% of the voxels a gene
@@ -133,6 +134,53 @@ Explanations sit behind the small **?** next to a label. Hover over it, focus it
 
 - Every active job has Pause, Resume and Stop. Pause keeps the process in memory; it is not a checkpoint, so shutting down still requires resuming from one.
 - On macOS and Linux, restarting the dashboard reconnects running and paused jobs.
+
+## Web app
+
+[`web/`](web/) is a static Vite site that runs the trained trees in the visitor's browser:
+pick a tree, change its genes, cut it and watch it grow back. No server does any work. The
+weights (about 130 KB) download once, then every step runs on the visitor's GPU through
+WebGPU, or in JavaScript where WebGPU is missing. Before using the GPU, the page runs three
+steps on both and keeps the CPU if they disagree. Both backends give the same tree for the
+same link, and the badge on the tree says which one is running; `?compute=cpu` forces the CPU.
+
+```sh
+cd web
+npm install
+npm run dev        # http://localhost:5173, reloads on save
+npm run build      # static files in web/dist
+npm run preview    # serve the build at http://localhost:4173
+```
+
+The network runs in [`web/src/nca/cpu.js`](web/src/nca/cpu.js) (JavaScript) and
+[`web/src/nca/gpu.js`](web/src/nca/gpu.js) (WGSL compute shaders, generated from the layer
+shapes). On the GPU, up to 256 steps go out in one submission and the state is read back once.
+On an Apple M-series laptop in Chrome, Max speed runs about 6,000 steps a second on the GPU
+and 500 on the CPU. Normal speed (24 steps a second) is smooth on either.
+
+`tests/test_web.py` checks that the JavaScript and WGSL steps match PyTorch. The WGSL tests
+need Dawn for Node (`npm install --no-save webgpu` in `web/`, about 130 MB, or set `MORPHOVOXEL_WEBGPU` to an
+installed `webgpu` package) and are skipped without it.
+
+To publish other runs, rewrite the models file and rebuild:
+
+```sh
+.venv/bin/python scripts/export_web.py                              # web/public/models.json from the default runs
+.venv/bin/python scripts/export_web.py --model conifer=runs/<run>   # publish a different run for one tree
+```
+
+The export takes the checkpoint each run's `benchmark.json` scored, so the scores the site
+shows match the models it runs.
+
+### Deploying to Vercel
+
+1. In Vercel, choose **Add New → Project** and import this repository.
+2. Set **Root Directory** to `web`. Vercel detects Vite, builds with `npm run build` and
+   serves `dist`.
+3. Deploy. Each push to `main` deploys again, and each pull request gets a preview.
+
+From the command line instead: `cd web && npx vercel` links the project and makes a preview,
+and `npx vercel --prod` publishes it. Any static host works the same way: serve `web/dist`.
 
 ## Training pipeline
 

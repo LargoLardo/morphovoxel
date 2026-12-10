@@ -17,3 +17,5 @@ htmlcov/
 build/
 dist/
 graphify-out/
+node_modules/
+.vercel/

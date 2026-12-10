@@ -1,0 +1,241 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MorphoVoxel · Grow a tree from one cell</title>
+  <meta name="description" content="A 3D neural cellular automaton grows trees from a single cell, on your own GPU. Change the genes, cut the tree, and watch it regrow.">
+  <meta property="og:title" content="MorphoVoxel · Grow a tree from one cell">
+  <meta property="og:description" content="A 3D neural cellular automaton grows trees from a single cell, on your own GPU.">
+  <meta name="color-scheme" content="light dark">
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+</head>
+<body>
+  <a class="skip" href="#lab">Skip to the simulator</a>
+  <header class="site">
+    <a class="brand" href="./" aria-label="MorphoVoxel home">
+      <svg viewBox="0 0 16 16" width="22" height="22" aria-hidden="true"><rect x="4" y="1" width="8" height="4" fill="#5cb85c"/><rect x="2" y="4" width="12" height="4" fill="#4aa64a"/><rect x="7" y="8" width="2" height="5" fill="#6d4c41"/><rect x="4" y="13" width="8" height="2" fill="#6d4c41"/></svg>
+      MorphoVoxel
+    </a>
+    <nav aria-label="Site">
+      <a href="#how">How it works</a>
+      <a href="https://github.com/LargoLardo/voxel_lab">GitHub</a>
+    </nav>
+  </header>
+
+  <main>
+    <section class="intro">
+      <h1>Grow a tree from one cell</h1>
+      <p>Every cell runs the same tiny neural network. Pick a tree, change its genes, then cut it and watch what grows back.</p>
+    </section>
+
+    <section id="lab" class="lab" aria-label="Tree simulator">
+      <div class="stage" id="stage">
+        <canvas id="view" role="img" aria-label="Loading the tree"></canvas>
+        <div class="hud">
+          <span class="chip" id="status" aria-live="polite">Loading…</span>
+          <div class="hud-right">
+            <span class="counter" id="counter"></span>
+            <button type="button" class="help compute" id="compute-badge" aria-label="Where this runs" aria-describedby="compute-tip" aria-controls="compute-tip" aria-expanded="false" data-backend="loading">…</button>
+            <span class="tip-text" role="tooltip" id="compute-tip"></span>
+          </div>
+        </div>
+        <div class="notice" id="notice" hidden>
+          <p id="notice-text"></p>
+          <button type="button" class="button primary" id="notice-action">Plant again</button>
+        </div>
+        <div class="toolbar" role="toolbar" aria-label="Simulation controls">
+          <button type="button" class="tool" id="play" aria-label="Pause" title="Pause (Space)">
+            <svg viewBox="0 0 24 24" aria-hidden="true" class="icon-pause"><path d="M8 5v14M16 5v14"/></svg>
+            <svg viewBox="0 0 24 24" aria-hidden="true" class="icon-play"><path d="M7 4.5v15l12-7.5z"/></svg>
+            <span id="play-label">Pause</span>
+          </button>
+          <button type="button" class="tool" id="regrow" title="Plant a new seed (R)">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>
+            <span>Regrow</span>
+          </button>
+          <button type="button" class="tool cut-tool" id="cut" aria-pressed="false" title="Cut: drag across the tree (C)">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M20 4 8.1 15.9M14.5 14.5 20 20M8.1 8.1 12 12"/></svg>
+            <span>Cut</span>
+          </button>
+          <span class="divider" aria-hidden="true"></span>
+          <button type="button" class="tool icon-only" id="recenter" aria-label="Reset view" title="Reset view">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7V3h4M21 7V3h-4M3 17v4h4M21 17v4h-4"/><circle cx="12" cy="12" r="3"/></svg>
+          </button>
+          <button type="button" class="tool icon-only" id="share" aria-label="Copy a link to this tree" title="Copy a link to this tree">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 14a5 5 0 0 0 7 0l3-3a5 5 0 0 0-7-7l-1 1"/><path d="M14 10a5 5 0 0 0-7 0l-3 3a5 5 0 0 0 7 7l1-1"/></svg>
+          </button>
+        </div>
+        <p class="hint" id="hint">Drag to turn · scroll or pinch to zoom</p>
+      </div>
+
+      <div class="panel">
+        <section class="card" data-tone="tree" aria-labelledby="step-tree">
+          <div class="card-head">
+            <h2 id="step-tree"><span class="num" aria-hidden="true">1</span>Tree</h2>
+            <button type="button" class="help" aria-label="About tree types" aria-describedby="tip-tree" aria-controls="tip-tree" aria-expanded="false">?</button>
+            <span class="tip-text" role="tooltip" id="tip-tree">Each tree type is its own trained network. Every one of them starts from the same single cell.</span>
+          </div>
+          <div class="families" id="families" role="radiogroup" aria-labelledby="step-tree"></div>
+        </section>
+
+        <section class="card" data-tone="genes" aria-labelledby="step-genes">
+          <div class="card-head">
+            <h2 id="step-genes"><span class="num" aria-hidden="true">2</span>Genes</h2>
+            <button type="button" class="help" aria-label="About genes" aria-describedby="tip-genes" aria-controls="tip-genes" aria-expanded="false">?</button>
+            <span class="tip-text" role="tooltip" id="tip-genes">Every cell gets the same genes. Change one and the same network grows a different tree. <span id="gene-mode-note">Each change regrows the tree from one cell.</span></span>
+            <div class="head-actions">
+              <button type="button" class="button ghost small" id="randomize">Randomize</button>
+              <button type="button" class="button ghost small" id="reset-genes">Reset</button>
+            </div>
+          </div>
+          <div class="genes" id="genes-main"></div>
+          <details class="more">
+            <summary>More genes</summary>
+            <div class="genes" id="genes-more"></div>
+            <div class="field">
+              <div class="field-row">
+                <span class="label-row">
+                  <label for="style">Style seed</label>
+                  <button type="button" class="help" aria-label="About the style seed" aria-describedby="tip-style" aria-controls="tip-style" aria-expanded="false">?</button>
+                  <span class="tip-text" role="tooltip" id="tip-style">Gives each tree small quirks of its own. The same genes with a different style give a different individual.</span>
+                </span>
+                <button type="button" class="button ghost small" id="shuffle-style">Shuffle</button>
+              </div>
+              <input type="number" id="style" min="0" max="2147483647" step="1" inputmode="numeric">
+            </div>
+          </details>
+        </section>
+
+        <section class="card" data-tone="damage" aria-labelledby="step-damage">
+          <div class="card-head">
+            <h2 id="step-damage"><span class="num" aria-hidden="true">3</span>Damage</h2>
+            <button type="button" class="help" aria-label="About damage" aria-describedby="tip-damage" aria-controls="tip-damage" aria-expanded="false">?</button>
+            <span class="tip-text" role="tooltip" id="tip-damage">Press <strong>Cut</strong> under the tree and drag across it, or use a quick cut. The cells that are left keep running the same rule, and some trees grow back.</span>
+          </div>
+          <div class="row">
+            <button type="button" class="button" id="cut-top">Cut off the top</button>
+            <button type="button" class="button" id="cut-side">Cut away one side</button>
+          </div>
+          <div class="field">
+            <div class="field-row">
+              <label for="cut-size">Cut size</label>
+              <output for="cut-size" id="cut-size-value">2</output>
+            </div>
+            <input type="range" id="cut-size" min="1" max="5" step="1" value="2">
+          </div>
+        </section>
+
+        <details class="card settings" data-tone="settings">
+          <summary>Settings</summary>
+          <div class="settings-body">
+            <fieldset class="field">
+              <legend>Speed</legend>
+              <div class="segmented">
+                <label><input type="radio" name="speed" value="slow"><span>Slow</span></label>
+                <label><input type="radio" name="speed" value="normal" checked><span>Normal</span></label>
+                <label><input type="radio" name="speed" value="fast"><span>Fast</span></label>
+                <label><input type="radio" name="speed" value="max"><span>Max</span></label>
+              </div>
+              <button type="button" class="button small" id="step-once">Advance one step</button>
+            </fieldset>
+
+            <fieldset class="field">
+              <legend class="label-row">Run on
+                <button type="button" class="help" aria-label="About where it runs" aria-describedby="tip-compute" aria-controls="tip-compute" aria-expanded="false">?</button>
+                <span class="tip-text" role="tooltip" id="tip-compute">Everything runs on your device, nothing on a server. With WebGPU the update rule runs on your graphics card; otherwise it runs in JavaScript on your processor. Both give the same tree.</span>
+              </legend>
+              <div class="segmented two">
+                <label><input type="radio" name="compute" value="auto" checked><span>GPU</span></label>
+                <label><input type="radio" name="compute" value="cpu"><span>CPU</span></label>
+              </div>
+              <p class="hint-text" id="compute-note"></p>
+            </fieldset>
+
+            <fieldset class="field">
+              <legend class="label-row">When genes change
+                <button type="button" class="help" aria-label="About gene changes" aria-describedby="tip-mode" aria-controls="tip-mode" aria-expanded="false">?</button>
+                <span class="tip-text" role="tooltip" id="tip-mode">Remodelling reshapes the grown tree in place. That is harder for the network, so the change shows less often.</span>
+              </legend>
+              <label class="choice"><input type="radio" name="gene-mode" value="regrow" checked> Regrow from one cell</label>
+              <label class="choice"><input type="radio" name="gene-mode" value="remodel"> Remodel the grown tree</label>
+            </fieldset>
+
+            <div class="field">
+              <div class="field-row">
+                <span class="label-row">
+                  <label for="growth-seed">Growth seed</label>
+                  <button type="button" class="help" aria-label="About the growth seed" aria-describedby="tip-seed" aria-controls="tip-seed" aria-expanded="false">?</button>
+                  <span class="tip-text" role="tooltip" id="tip-seed">Each step, a random half of the cells update. This seed fixes that order, so a link replays the same growth. Gene changes keep it; Regrow picks a new one.</span>
+                </span>
+                <button type="button" class="button ghost small" id="new-seed">New</button>
+              </div>
+              <input type="number" id="growth-seed" min="0" max="4294967295" step="1" inputmode="numeric">
+            </div>
+
+            <div class="field">
+              <label class="choice"><input type="checkbox" id="faint"> Show faint cells</label>
+              <label class="choice"><input type="checkbox" id="autorotate"> Turn slowly when idle</label>
+            </div>
+
+            <div class="field">
+              <h3>This model</h3>
+              <dl class="facts" id="model-facts"></dl>
+            </div>
+
+            <p class="hint-text keys"><kbd>Space</kbd> play or pause · <kbd>R</kbd> regrow · <kbd>C</kbd> cut</p>
+          </div>
+        </details>
+      </div>
+    </section>
+
+    <section id="how" class="how" aria-labelledby="how-title">
+      <h2 id="how-title">How it works</h2>
+      <div class="cards">
+        <article data-tone="tree">
+          <h3>One cell, one rule</h3>
+          <p>The tree starts as one cell in a 16×16×16 grid. Each step, every living cell looks at its neighbours and runs the same small network, about 6,000 weights, to update itself. No cell sees the whole tree.</p>
+        </article>
+        <article data-tone="genes">
+          <h3>Genes steer the rule</h3>
+          <p>Every cell receives the same genome: a tree type, eight shape genes and a style seed. The network learned what each gene does by growing pairs of trees that differ in one gene.</p>
+        </article>
+        <article data-tone="damage">
+          <h3>Damage and repair</h3>
+          <p>Cut the tree and the surviving cells keep running the rule. Some trees grow back and some only partly: repair was not the main training goal.</p>
+        </article>
+        <article data-tone="compute">
+          <h3>Runs on your device</h3>
+          <p>The trained weights download once, about 130 KB. Then every step runs on your own GPU through WebGPU, or in JavaScript where WebGPU is missing. No server does any work.</p>
+        </article>
+      </div>
+      <div class="legend" aria-label="Colour key">
+        <span><i style="background:#6d4c41"></i>Trunk and roots</span>
+        <span><i style="background:#c8a27c"></i>Branches</span>
+        <span><i style="background:#5cb85c"></i>Leaves</span>
+      </div>
+    </section>
+
+    <section id="results" class="results" aria-labelledby="results-title">
+      <div class="title-row">
+        <h2 id="results-title">How well it works</h2>
+        <button type="button" class="help" aria-label="About these scores" aria-describedby="tip-results" aria-controls="tip-results" aria-expanded="false">?</button>
+        <span class="tip-text" role="tooltip" id="tip-results">Scored on a fixed benchmark of 140 growths of 1,024 steps each. <strong>Shape match</strong> is the overlap (IoU) between the default tree and its target, where 1 is perfect. <strong>Gene response</strong> is the share of the cells a gene change should alter that it alters correctly; the goal is 0.70. The line on each bar marks the goal.</span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th scope="col">Tree type</th><th scope="col">Shape match</th><th scope="col">Gene response</th><th scope="col">Seeds that died</th></tr></thead>
+          <tbody id="results-body"></tbody>
+        </table>
+      </div>
+      <p class="note">No tree type reaches the gene-response goal yet. Full results, ablations and training code are in the <a href="https://github.com/LargoLardo/voxel_lab#results">repository</a>.</p>
+    </section>
+  </main>
+
+  <footer class="site">
+    <p>MorphoVoxel is a research prototype, trained with PyTorch. Here it runs with WebGPU or plain JavaScript, drawn with <a href="https://threejs.org">three.js</a>. <a href="https://github.com/LargoLardo/voxel_lab">Source and training code</a>.</p>
+  </footer>
+  <noscript><p class="noscript">This simulator needs JavaScript.</p></noscript>
+  <script type="module" src="/src/main.js"></script>
+</body>
+</html>

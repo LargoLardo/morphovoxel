@@ -1,0 +1,152 @@
+"""Export trained tree checkpoints for the web app in web/.
+
+    .venv/bin/python scripts/export_web.py                  # writes web/public/models.json
+    .venv/bin/python scripts/export_web.py --model conifer=runs/ABL_conifer_pair_on_s2
+
+Only model weights and a few benchmark numbers are written: no optimizer state,
+pools or paths outside the run name. web/src/nca/ runs the same update rule, on
+the visitor's GPU (gpu.js) or CPU (cpu.js).
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from morphovoxel.genomes import TREE_FAMILIES, TREE_GENE_SPECS, TREE_STYLE_PHASE_SCALE, TreeGenome
+from morphovoxel.lab import LabSession
+from morphovoxel.model_3d import NeuralCA3D
+
+ROOT = Path(__file__).resolve().parents[1]
+# The best checkpoint per family on the fixed benchmark, preferring runs where no seed died.
+DEFAULT_MODELS = {
+    "weeping": "runs/ABL_live_s0",
+    "conifer": "runs/ABL_conifer_pair_on_s2",
+    "broad_canopy": "runs/ABL_broad_canopy_pair_on_s1",
+    "branching": "runs/ABL_branching_pair_on_s0",
+}
+FORMAT_VERSION = 1
+
+
+def _b64(tensor: torch.Tensor) -> str:
+    array = tensor.detach().cpu().contiguous().numpy().astype("<f4", copy=False)
+    return base64.b64encode(array.tobytes()).decode("ascii")
+
+
+def _report(run: Path) -> dict | None:
+    path = run / "benchmark.json"
+    return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
+
+
+def _benchmark(report: dict) -> dict:
+    rows = report["rows"]
+    horizon = max(row["steps"] for row in rows)
+    final = [row for row in rows if row["steps"] == horizon]
+    base = [row["iou"] for row in final if row["case"] == "base" and row["style"] == 42]
+    return {
+        "steps": horizon,
+        "growths": len(final),
+        "base_iou": round(float(np.mean(base)), 3) if base else None,
+        "mean_iou": round(float(np.mean([row["iou"] for row in final])), 3),
+        "gene_response": round(float(report["summary"]["gene_response"]), 3),
+        "dead": sum(1 for row in final if row["volume"] == 0),
+    }
+
+
+def model_layers(model: NeuralCA3D) -> list[dict]:
+    """The per-voxel network as dense layers: weight rows are [out][in], ReLU between."""
+    convs = [layer for layer in model.update if isinstance(layer, torch.nn.Conv3d)]
+    return [{
+        "in": layer.in_channels,
+        "out": layer.out_channels,
+        "relu": index < len(convs) - 1,
+        "weight": _b64(layer.weight[:, :, 0, 0, 0]),
+        "bias": _b64(layer.bias),
+    } for index, layer in enumerate(convs)]
+
+
+def export_model(run: Path, family: str) -> dict:
+    # Export the checkpoint the benchmark scored, so the published numbers describe these weights.
+    report = _report(run)
+    checkpoint = Path(report["checkpoint"]).name if report else "latest.pt"
+    session = LabSession.from_run(run, requested_device="cpu", requested_checkpoint=checkpoint)
+    if report and report["sha256"] != session.checkpoint_sha256:
+        raise ValueError(f"{run.name}: {checkpoint} changed after benchmark.json was written; re-run the benchmark")
+    model = session.model
+    if not isinstance(model, NeuralCA3D) or model.context_channels:
+        raise ValueError(f"{run.name}: the web app runs single-family gene models without environment context")
+    if session.active_tree_genome is None or session.active_tree_genome.family != family:
+        raise ValueError(f"{run.name} is not a {family} model")
+    trained = [spec.name for spec in TREE_GENE_SPECS
+               if spec.stage == "family" or bool(session.config.get("train_light_tropism", False))]
+    return {
+        "family": family,
+        "run": run.name,
+        "checkpoint": session.checkpoint_name,
+        "sha256": session.checkpoint_sha256,
+        "fire_rate": model.fire_rate,
+        "trained_genes": trained,
+        "layers": model_layers(model),
+        "benchmark": _benchmark(report) if report else None,
+    }
+
+
+def export(models: dict[str, str]) -> dict:
+    layout = None
+    exported = {}
+    for family, run in models.items():
+        if family not in TREE_FAMILIES:
+            raise ValueError(f"unknown family {family!r}")
+        session = LabSession.from_run(ROOT / run, requested_device="cpu")
+        shape = (session.shape, session.layout.materials, session.layout.hidden, int(session.config.get("seed_size", 1) or 1))
+        if layout is not None and shape != layout:
+            raise ValueError("every exported model must share one world shape and state layout")
+        if float(session.config.get("seed_noise", 0) or 0):
+            raise ValueError("seed noise is not supported by the web app")
+        layout = shape
+        exported[family] = export_model(ROOT / run, family)
+    (world, *_), materials, hidden, seed_size = layout
+    return {
+        "format": FORMAT_VERSION,
+        "world": world,
+        "materials": materials,
+        "hidden": hidden,
+        "channels": 1 + materials + hidden,
+        "seed_size": seed_size,
+        "living_threshold": 0.1,
+        "genome": {
+            "families": list(TREE_FAMILIES),
+            "genes": [{"name": spec.name, "label": spec.label, "min": spec.minimum, "max": spec.maximum,
+                       "default": spec.default} for spec in TREE_GENE_SPECS],
+            "style_features": TreeGenome.MODEL_STYLE_FEATURES,
+            "style_phase_scale": TREE_STYLE_PHASE_SCALE,
+            "default_style_seed": 42,
+        },
+        "models": exported,
+    }
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--model", action="append", default=[], metavar="FAMILY=RUN",
+                        help="replace one family's run (repeatable)")
+    parser.add_argument("--output", type=Path, default=ROOT / "web/public/models.json")
+    args = parser.parse_args()
+    models = dict(DEFAULT_MODELS)
+    for item in args.model:
+        family, _, run = item.partition("=")
+        models[family] = run
+    payload = export(models)
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    args.output.write_text(json.dumps(payload, separators=(",", ":")) + "\n", encoding="utf-8")
+    print(f"wrote {args.output} ({args.output.stat().st_size / 1024:.0f} KiB)")
+    for family, model in payload["models"].items():
+        print(f"  {family:13} {model['run']:32} {model['benchmark']}")
+
+
+if __name__ == "__main__":
+    main()
