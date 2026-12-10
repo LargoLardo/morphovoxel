@@ -1041,6 +1041,9 @@ HTML = r'''<!doctype html>
 .opt{color:var(--muted);font-weight:400}
 .hint{margin-top:6px;color:var(--muted);font-size:12px;line-height:1.45}
 input,select,textarea{width:100%;min-height:36px;padding:7px 10px;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--surface);color:var(--text);transition:border-color .12s,box-shadow .12s}
+/* Own chevron, inset like the text, instead of the native arrow at the edge. */
+select{-webkit-appearance:none;appearance:none;padding-right:32px;background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath d='M3 4.5 6 7.5 9 4.5' fill='none' stroke='%235f655d' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");background-repeat:no-repeat;background-position:right 9px center;background-size:12px 12px;cursor:pointer}
+@media (prefers-color-scheme:dark){select{background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath d='M3 4.5 6 7.5 9 4.5' fill='none' stroke='%239da59c' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E")}}
 input:not([type=range]):not([type=checkbox]):hover,select:hover,textarea:hover{border-color:color-mix(in srgb,var(--text) 28%,var(--border))}
 input:not([type=range]):not([type=checkbox]):focus,select:focus,textarea:focus{outline:none;border-color:var(--accent);box-shadow:var(--ring)}
 input[type=range]{min-height:24px;padding:0;border:0;background:transparent;accent-color:var(--accent)}input[type=checkbox]{flex:none;width:16px;height:16px;min-height:0;margin:2px 0 0;accent-color:var(--accent)}
