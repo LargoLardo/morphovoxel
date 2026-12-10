@@ -98,6 +98,7 @@ passes so far. These are the `pair_on` checkpoints, over all three seeds:
 | Largest connected fraction | ≥ .85 | .966 | .379 | ❌ |
 | Late drift (896 → 1,024 steps) | ≤ .05 | .005 | .246 | ❌ |
 | Peak state magnitude | ≤ 4 | 8.0 | 8.6 | ❌ |
+| Cells with occupancy outside 0–1 | 0 | .246 | .258 | ❌ |
 | Gene response | ≥ .70 | .365 | | ❌ |
 | Live-edit accuracy | ≥ .70 | .446 (`live`: .567) | | ❌ |
 
@@ -120,7 +121,15 @@ On Windows, use `.venv\Scripts\python` and backslashes in paths. Run all command
 
 ## Dashboard
 
-The dashboard launches training presets, follows logs and live previews, and opens checkpoints in an interactive 3D viewer where you can place seeds, play or step growth, and erase parts of the tree. The Tree Genome Lab edits genes and environments, validates candidates, and admits them to the Variant Archive.
+The sidebar has two groups.
+
+- **Train** goes through the four stages in order: specialist, tree family, regeneration and environment. Each stage has its own colour, used on its sidebar number, page heading, run tags and job tags. A stage page has a form for a new run and a list of that stage's runs and jobs. The form is grouped into *What to train* (preset, tree type, curriculum, starting checkpoint), *Run* (name, device, live preview) and *Advanced* (quick settings and the full YAML config, both collapsed). Each run is one row; its settings and the delete action are behind ⋯.
+- **Inspect** has three pages:
+  - **View Checkpoints** opens a run in a 3D viewer, with controls grouped into *Open*, *Grow* and *Edit*. Play or step growth, compare it with its training target, then choose *Damage / erase* and click or drag on the tree to cut it and watch it regrow. *Edit genes* and *Edit environment* open the Tree Genome Lab and Environment Lab, which edit, validate and archive genomes.
+  - **Stability Evaluation** runs a long pass/fail test.
+  - **Variant Archive** lists saved genomes.
+
+Explanations sit behind the small **?** next to a label. Hover over it, focus it with the keyboard, or tap it on a phone; Escape closes it. The dashboard follows the system's light or dark theme and works at phone width.
 
 - Every active job has Pause, Resume and Stop. Pause keeps the process in memory; it is not a checkpoint, so shutting down still requires resuming from one.
 - On macOS and Linux, restarting the dashboard reconnects running and paused jobs.

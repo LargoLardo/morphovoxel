@@ -288,6 +288,46 @@ assert.equal(container.logs[0].scrollTop,800);
     subprocess.run([node, "-e", script], check=True, capture_output=True, text=True)
 
 
+def test_polling_refresh_keeps_disclosures_the_reader_opened():
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is required to execute the dashboard JavaScript regression check")
+    functions = [re.search(rf"function {name}\(.*?\n\}}", HTML, re.DOTALL).group()
+                 for name in ("renderWithLogScroll", "renderPreservingDetails")]
+    script = """
+const assert=require('node:assert/strict');
+const container={
+    scrollTop:30,scrollLeft:0,html:'',details:[],
+    querySelectorAll(selector){return selector.startsWith('details')?this.details:[]},
+    set innerHTML(value){
+        this.html=value;
+        this.details=[...value.matchAll(/<details( open)? data-open-key="([^"]*)"/g)]
+            .map(match=>({open:Boolean(match[1]),dataset:{openKey:match[2].replaceAll('&amp;','&')}}));
+        this.scrollTop=0;
+    }
+};
+""" + "\n".join(functions) + r"""
+const page=keys=>keys.map(key=>`<details data-open-key="${key}" class="run-preset"><summary>${key}</summary></details>`).join('');
+renderPreservingDetails(container,page(['run:a','run:b&amp;c','run-log']));
+assert.deepEqual(container.details.map(item=>item.open),[false,false,false]);
+assert.equal(container.scrollTop,30);
+
+// The reader opens two disclosures; the next poll reorders cards and adds a run.
+container.details[1].open=true;container.details[2].open=true;
+renderPreservingDetails(container,page(['run-log','run:new','run:a','run:b&amp;c']));
+assert.deepEqual(container.details.map(item=>item.open),[true,false,false,true]);
+assert.equal(container.html.match(/<details open /g).length,2);
+
+// Closing one is remembered, and removed runs are forgotten.
+container.details[0].open=false;
+renderPreservingDetails(container,page(['run-log','run:b&amp;c']));
+assert.deepEqual(container.details.map(item=>item.open),[false,true]);
+renderPreservingDetails(container,page(['run:a']));
+assert.deepEqual(container.details.map(item=>item.open),[false]);
+"""
+    subprocess.run([node, "-e", script], check=True, capture_output=True, text=True)
+
+
 def test_checkpoint_selector_handles_empty_dashboard_and_preserves_selection():
     node = shutil.which("node")
     if node is None:
@@ -619,7 +659,8 @@ def test_running_job_renders_training_stats_without_an_image():
     if node is None:
         pytest.skip("Node.js is required to check the dashboard controls")
     function = re.search(r"function trainingStats\(.*?\n\}", HTML, re.DOTALL).group()
-    render = next(line for line in HTML.splitlines() if line.startswith("function jobs()"))
+    render = "\n".join(next(line for line in HTML.splitlines() if line.startswith(prefix))
+                       for prefix in ("const stageNames=", "function stageTag(", "function jobs()"))
     script = """
 const assert=require('node:assert/strict');
 const count={}, $=()=>count, esc=String;
@@ -650,6 +691,17 @@ state.jobs[0].progress.completed_iterations=3;
 assert.match(jobs(),/last 3/);
 state.jobs[0].progress=null;
 assert.doesNotMatch(jobs(),/NaN|average loss/);
+// Status is shown as text plus shape, and the job carries its stage's colour tag.
+assert.match(jobs(),/<article class="job" data-status="running">/);
+assert.match(jobs(),/class="state running">Running</);
+assert.doesNotMatch(jobs(),/class="chip"/);
+assert.equal(count.className,'busy');
+state.runs=[{name:'tree',kind:'regeneration'}];
+assert.match(jobs(),/class="chip" data-stage="regeneration">Regeneration</);
+assert.match(jobs(),/data-job-stats="tree"/);
+state.jobs[0].status='failed';
+assert.match(jobs(),/class="state failed">Failed</);
+assert.equal(count.className,'');
 """
     subprocess.run([node, "-e", script], check=True, capture_output=True, text=True)
 
@@ -762,9 +814,12 @@ def test_dashboard_serves_configs_runs_and_blocks_traversal(tmp_path):
     try:
         root = urlopen(f"http://127.0.0.1:{server.server_port}/", timeout=5).read().decode()
         payload = json.load(urlopen(f"http://127.0.0.1:{server.server_port}/api/state", timeout=5))
-        assert "Experiment control room" in root
+        assert "Training workbench" in root and '<main class="main" id="main"' in root
+        assert 'aria-label="Workbench pages"' in root and 'aria-controls="siteNav"' in root
+        assert ":focus-visible" in root and "prefers-reduced-motion" in root and "prefers-color-scheme:dark" in root
         assert "saved runs" in root and "active jobs" in root
-        assert "Overview is an information page" in root
+        assert "Grow a tree from one cell" in root and "Key terms" in root
+        assert "Pick a run and press Open checkpoint." in root
         assert "Quick settings" in root
         assert "View Checkpoints" in root
         assert "Specialist" in root and "Tree Genome Lab" in root and "Environment Lab" in root
@@ -796,8 +851,26 @@ def test_dashboard_serves_configs_runs_and_blocks_traversal(tmp_path):
         assert "/api/checkpoint/delete" in root
         assert "/api/run/delete" in root and "/api/job/delete" in root
         assert "data-run-preset" in root and "data-run-delete" in root and "Delete job" in root
-        assert "font-size:30px" in root and "scaleX(2) rotate(180deg)" in root
-        assert ".run-card [data-run-delete]{margin-left:auto;padding:4px 8px;font-size:11px" in root
+        # Destructive run actions sit inside each run row's collapsed "Settings and actions" (⋯) disclosure.
+        settings = root.index('class="run-preset" data-run-preset><summary title="Settings and actions">')
+        assert settings < root.index('class="btn small danger" data-run-delete=') < root.index("</details></article>", settings)
+        assert "Settings and actions for ${esc(run.name)}" in root
+        # The sidebar no longer carries a local-server footer.
+        assert "Local server" not in root and "side-foot" not in root
+        # Explanations live behind one tooltip implementation; every ? button points at a real tooltip.
+        controls = re.findall(r'<button type="button" class="help"[^>]*aria-controls="([^"$]+)"', root)
+        assert len(controls) >= 25
+        for tip_id in controls:
+            assert f'class="tip-text" role="tooltip" id="{tip_id}"' in root
+            assert f'aria-describedby="{tip_id}' in root
+        assert root.count("function helpTip(") == 1 and root.count("function setupTips(") == 1
+        assert '<p class="hint" id="labToolHint">' in root  # the live mouse-tool hint stays visible
+        assert 'id="dependencyCheckpointMissing"' in root  # so does a missing-dependency warning
+        # Stages and setting groups are colour-coded and labelled in text, not colour alone.
+        for stage in ("specialist", "family", "regeneration", "environment"):
+            assert f'data-stage="{stage}"' in root and f"--c-{stage}:" in root
+        for group in ("What to train", "Advanced", ">Open<", ">Grow<", ">Edit<"):
+            assert group in root
         assert "Permanently delete" in root
         assert "kind==='specialist'?null" in root
         assert ".field[hidden]{display:none}" in root
