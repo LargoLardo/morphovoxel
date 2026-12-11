@@ -17,11 +17,35 @@ def _relu_offset_scale(value: torch.Tensor, offset: torch.Tensor, scale: torch.T
     return F.relu((value + offset) * scale)
 
 
-def _living_update(state: torch.Tensor, delta: torch.Tensor, fire: torch.Tensor) -> torch.Tensor:
-    before = F.max_pool3d(state[:, :1], 3, stride=1, padding=1) > 0.1
+def _max_pool(values: torch.Tensor) -> torch.Tensor:
+    return F.max_pool3d(values, 3, stride=1, padding=1)
+
+
+def _shifted_max(values: torch.Tensor) -> torch.Tensor:
+    """``_max_pool`` as the maximum of shifted copies along each axis in turn.
+
+    A maximum rounds nothing, so the values are identical. Compiled for Metal this
+    fuses into the living update; the generated max_pool3d kernel alone took longer
+    than the rest of the step's elementwise work.
+    """
+    values = F.pad(values, (1, 1, 1, 1, 1, 1), value=float("-inf"))
+    for axis in (-1, -2, -3):
+        length = values.shape[axis] - 2
+        values = torch.maximum(torch.maximum(values.narrow(axis, 0, length), values.narrow(axis, 1, length)),
+                               values.narrow(axis, 2, length))
+    return values
+
+
+def _living_update(state: torch.Tensor, delta: torch.Tensor, fire: torch.Tensor, neighbourhood_max=_max_pool) -> torch.Tensor:
+    before = neighbourhood_max(state[:, :1]) > 0.1
     updated = state + delta * fire * before
-    alive = before & (F.max_pool3d(updated[:, :1], 3, stride=1, padding=1) > 0.1)
+    alive = before & (neighbourhood_max(updated[:, :1]) > 0.1)
     return updated * alive
+
+
+def _metal_living_update(state: torch.Tensor, delta: torch.Tensor, fire: torch.Tensor) -> torch.Tensor:
+    """The living update as written for compilation: the same values as ``_living_update``."""
+    return _living_update(state, delta, fire, _shifted_max)
 
 
 def _steer(features: torch.Tensor, style: torch.Tensor) -> torch.Tensor:
@@ -66,7 +90,7 @@ def _block_features(state: torch.Tensor, index: torch.Tensor, block: int, style:
 def _block_update(state: torch.Tensor, hidden: torch.Tensor, index: torch.Tensor, fire: torch.Tensor,
                   block: int) -> torch.Tensor:
     delta = hidden.new_zeros(state[:, :1].numel() // block ** 3, state.shape[1], block ** 3)
-    return _living_update(state, _unblockify(delta.index_copy(0, index, hidden), state.shape, block), fire)
+    return _metal_living_update(state, _unblockify(delta.index_copy(0, index, hidden), state.shape, block), fire)
 
 
 def _clamp_state(state: torch.Tensor, limit: float) -> torch.Tensor:
@@ -250,7 +274,7 @@ class NeuralCA3D(nn.Module):
         fire = torch.rand_like(state[:, :1]) <= self.fire_rate if fire_mask is None else fire_mask
         if fire.shape != state[:, :1].shape:
             raise ValueError("fire_mask must have shape [B,1,D,H,W]")
-        updated = (compiled(_living_update) if mps else _living_update)(state, delta, fire)
+        updated = (compiled(_metal_living_update) if mps else _living_update)(state, delta, fire)
         return updated if self.state_clamp is None else _clamp_state(updated, self.state_clamp)
 
     def _block_forward(self, state, genome, context, fire_mask, prepared_conditioning) -> torch.Tensor:
@@ -424,5 +448,5 @@ class TreeFamilyNCA3D(nn.Module):
         fire = torch.rand_like(state[:, :1]) <= self.fire_rate if fire_mask is None else fire_mask
         if fire.shape != state[:, :1].shape:
             raise ValueError("fire_mask must have shape [B,1,D,H,W]")
-        updated = (compiled(_living_update) if mps else _living_update)(state, delta, fire)
+        updated = (compiled(_metal_living_update) if mps else _living_update)(state, delta, fire)
         return updated if self.state_clamp is None else _clamp_state(updated, self.state_clamp)

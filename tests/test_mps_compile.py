@@ -71,3 +71,26 @@ def test_compiled_kernels_are_for_training_only():
     with torch.no_grad():
         assert not mps_training(state)
     assert not mps_training(state.cpu())
+
+
+def test_shifted_max_is_exactly_the_max_pool():
+    from morphovoxel.model_3d import _max_pool, _shifted_max
+    values = torch.randn(3, 2, 5, 6, 7, generator=torch.Generator().manual_seed(0)) - 1  # mostly negative
+    assert torch.equal(_shifted_max(values), _max_pool(values))
+
+
+def test_compiled_living_update_matches_eager_bit_for_bit():
+    from morphovoxel.model_3d import _living_update, _metal_living_update
+    from morphovoxel.perception_3d import compiled
+    generator = torch.Generator().manual_seed(4)
+    alive = torch.rand(4, 1, 8, 8, 8, generator=generator) > .7
+    state = (torch.rand(4, 13, 8, 8, 8, generator=generator) * alive).to("mps").requires_grad_()
+    delta = (torch.randn(4, 13, 8, 8, 8, generator=generator) * .1).to("mps").requires_grad_()
+    fire = (torch.rand(4, 1, 8, 8, 8, generator=generator) < .5).to("mps")
+    weight = torch.randn(4, 13, 8, 8, 8, generator=generator).to("mps")
+    results = []
+    for function in (compiled(_metal_living_update), _living_update):
+        updated = function(state, delta, fire)
+        results.append((updated.detach(), *torch.autograd.grad((updated * weight).sum(), (state, delta))))
+    for compiled_value, eager_value in zip(*results):
+        assert torch.equal(compiled_value, eager_value)
