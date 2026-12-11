@@ -94,3 +94,56 @@ def test_compiled_living_update_matches_eager_bit_for_bit():
         results.append((updated.detach(), *torch.autograd.grad((updated * weight).sum(), (state, delta))))
     for compiled_value, eager_value in zip(*results):
         assert torch.equal(compiled_value, eager_value)
+
+
+@pytest.mark.parametrize("options", [
+    {"genome_size": 0},
+    {"genome_size": 15, "gene_modulation": True, "steer_style": True},
+    {"genome_size": 15, "hidden_layers": [32, 16], "state_clamp": 2.0, "steer_style": True},
+    {"genome_size": 15, "context_channels": 12, "gene_modulation": True},
+], ids=["specialist", "steered_modulated", "deeper_clamped", "environment"])
+def test_compiled_training_rollout_matches_eager_values_and_gradients(options, monkeypatch):
+    """Compiled Metal training (stencil and steering in one kernel, the gene scale
+    prepared once per rollout) against the same rollout with compilation off."""
+    import morphovoxel.perception_3d as perception
+    from morphovoxel.model_3d import NeuralCA3D
+    from morphovoxel.rollout import rollout
+    options = dict(options)
+    genome_size, context_channels = options.pop("genome_size"), options.pop("context_channels", 0)
+    torch.manual_seed(5)
+    model = NeuralCA3D(13, 64, genome_size, 0.5, context_channels, **options).to("mps")
+    for parameter in model.parameters():  # trained-looking weights, not the zero-initialized ones
+        parameter.data.normal_(0, .05)
+    generator = torch.Generator().manual_seed(6)
+    alive = torch.rand(4, 1, 8, 8, 8, generator=generator) > .6
+    initial = (torch.rand(4, 13, 8, 8, 8, generator=generator) * alive).to("mps")
+    genome = torch.randn(4, genome_size, generator=generator).to("mps") if genome_size else None
+    context = torch.randn(4, context_channels, 8, 8, 8, generator=generator).to("mps") if context_channels else None
+    weight = torch.randn(4, 13, 8, 8, 8, generator=generator).to("mps")
+    results = []
+    for compile_step in (True, False):
+        monkeypatch.setattr(perception, "MPS_COMPILE", compile_step)
+        torch.mps.manual_seed(7)
+        state = initial.clone().requires_grad_()
+        final, _ = rollout(model, state, 6, genome, context=context, shared_fire_pairs=True)
+        gradients = torch.autograd.grad((final * weight).sum(), [state, *model.parameters()])
+        results.append((final.detach(), *gradients))
+    torch.testing.assert_close(results[0][0], results[1][0], rtol=1e-5, atol=1e-6)
+    for compiled_value, eager_value in zip(results[0][1:], results[1][1:]):
+        # Summation order differs; compare with each gradient's own scale.
+        assert (compiled_value - eager_value).abs().max() <= 1e-5 * eager_value.abs().max()
+
+
+def test_prepared_gene_scale_matches_the_per_step_scale():
+    from morphovoxel.model_3d import NeuralCA3D
+    from functools import partial
+    torch.manual_seed(8)
+    model = NeuralCA3D(13, 16, 15, 0.5, 0, gene_modulation=True)
+    for parameter in model.parameters():
+        parameter.data.normal_(0, .1)
+    state, genome = torch.rand(2, 13, 6, 6, 6), torch.randn(2, 15)
+    fire = torch.rand(2, 1, 6, 6, 6) < .5
+    prepared = model.prepare_conditioning(genome, state.new_empty((2, 0, 1, 1, 1)))
+    assert len(prepared) == 3
+    torch.testing.assert_close(partial(model, prepared_conditioning=prepared)(state, genome, fire_mask=fire),
+                               model(state, genome, fire_mask=fire))
