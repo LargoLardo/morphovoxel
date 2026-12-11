@@ -38,3 +38,29 @@ def test_tree_genome_random_mutation_interpolation_and_locks_are_reproducible():
     assert midpoint.genes == pytest.approx(tuple((a + b) / 2 for a, b in zip(left.genes, right.genes)))
     with pytest.raises(ValueError, match="same discrete"):
         left.interpolate(TreeGenome.random(4, family="weeping"), 0.5)
+
+
+def test_conifer_target_is_a_closed_cone_that_every_shape_gene_changes():
+    # Axis order is z, y, x with gravity toward +z: smaller z is higher up.
+    names = [spec.name for spec in TREE_GENE_SPECS]
+    for style in (42, 7, 1_500_000):
+        occupancy, materials = make_tree_target(TreeGenome(family="conifer", style_seed=style), 16)
+        occupied = occupancy > .5
+        layers = [z for z in range(16) if occupied[z].any()]
+        # Needles close the top: the highest layer is all leaves, not a bare trunk tip.
+        assert (materials[layers[0]][occupied[layers[0]]] == 3).all()
+        # The crown narrows upward: each leaf layer's width, from its widest down to the tip.
+        widths = [np.ptp(np.nonzero((materials[z] == 3).any(0))[0]) + 1 if (materials[z] == 3).any() else 0
+                  for z in range(16)]
+        widest = int(np.argmax(widths))
+        assert widths[widest] >= 5 and widths[layers[0]] <= 2
+        assert all(widths[z] <= widths[z + 1] for z in range(layers[0], widest))
+    neutral = make_tree_target(TreeGenome(family="conifer", style_seed=42), 16)[0]
+    for name in names:
+        if name == "light_tropism":
+            continue  # acts only through an environment's light direction
+        for value in (-1.0, 1.0):
+            genes = [0.0] * len(names)
+            genes[names.index(name)] = value
+            changed = make_tree_target(TreeGenome(family="conifer", genes=tuple(genes), style_seed=42), 16)[0]
+            assert (changed != neutral).sum() >= 5, (name, value)

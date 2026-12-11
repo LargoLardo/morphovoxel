@@ -9,10 +9,11 @@ import numpy as np
 from ..environment import ENVIRONMENT_CHANNELS, EnvironmentSpec, make_environment_context
 from ..genomes import TreeGenome
 
-TREE_TARGET_VERSION = 5
+TREE_TARGET_VERSION = 6
 # Earlier versions share the model layout, but their pooled targets and
-# validation scores must be rebuilt when training resumes.
-TREE_TARGET_COMPATIBLE_VERSIONS = (3, 4, TREE_TARGET_VERSION)
+# validation scores must be rebuilt when training resumes. Version 6 reshaped
+# the conifer into a closed cone of whorls; the other families are unchanged.
+TREE_TARGET_COMPATIBLE_VERSIONS = (3, 4, 5, TREE_TARGET_VERSION)
 
 
 @lru_cache(maxsize=16)
@@ -81,6 +82,62 @@ def _seed_component(mask: np.ndarray, seed: tuple[int, int, int]) -> np.ndarray:
     return kept
 
 
+def _conifer_crown(
+    shape: tuple[int, int, int],
+    center: np.ndarray,
+    top: np.ndarray,
+    genome: TreeGenome,
+    *,
+    reach: float,
+    fullness: float,
+    sturdiness: float,
+    shift: np.ndarray,
+) -> np.ndarray:
+    """Needles of a conifer: stacked whorl skirts narrowing to a closed spire.
+
+    ``reach`` is the widest skirt's radius, ``fullness`` (0 to 1) thickens the
+    skirts until they merge, ``sturdiness`` (trunk thickness above its minimum)
+    deepens them a little as it does other families' foliage, and ``shift``
+    offsets the crown sideways.
+    """
+    zz, yy, xx = _ball_coordinates(shape)
+    leaves = np.zeros(shape, dtype=bool)
+    style_phase = genome.style_phase
+    whorls = 3 + int(_normalized(genome, "branch_density") * 2 + 0.5)
+    # Positive inclination lifts the skirts; negative lets them droop (gravity is +z).
+    slope = 0.3 - 0.5 * genome.value("branch_inclination")
+    # Neighbouring columns of a skirt differ in height by up to |slope|; at least
+    # 1 + |slope| thick, they always share a layer, so each skirt is face-connected.
+    thickness = 1 + abs(slope) + 1.2 * fullness + 0.3 * sturdiness
+    crown_base, crown_top = 0.28, 0.82
+    for index in range(whorls):
+        level = index / max(1, whorls - 1)
+        fraction = crown_base + (crown_top - crown_base) * level
+        on_trunk = center + (top - center) * fraction
+        middle = on_trunk + shift * (1 - 0.5 * level)
+        radius = 0.9 + (reach - 0.9) * (1 - fraction) / (1 - crown_base)
+        distance = np.sqrt((yy - middle[1]) ** 2 + (xx - middle[2]) ** 2)
+        # A slightly irregular, style-dependent outline instead of a perfect disc.
+        angle = np.arctan2(yy - middle[1], xx - middle[2])
+        outline = radius * (1 + 0.12 * np.cos(3 * angle + style_phase + index * 1.3))
+        # Keep only columns joined to the skirt's centre by faces, not just corners.
+        hub = tuple(int(min(max(np.floor(value + 0.5), 0), limit - 1)) for value, limit in zip(middle[1:], shape[1:]))
+        disc = _seed_component(distance <= outline, (0, *hub))
+        height = middle[0] + slope * distance
+        leaves |= disc & (np.abs(zz - height) <= thickness / 2)
+        # An offset crown still hangs from the trunk.
+        _centerline(leaves, on_trunk, middle)
+    # The spire: a tapering cone from the top whorl to just above the leader.
+    tip = top + np.array((-0.6, 0.0, 0.0))
+    tip[0] = max(tip[0], 0.0)
+    start = center + (top - center) * crown_top + shift * 0.5
+    steps = max(4, int(np.linalg.norm(tip - start) * 3))
+    for fraction in np.linspace(0, 1, steps):
+        _ball(leaves, *(start + (tip - start) * fraction), (1.2 + 0.5 * fullness) * (1 - fraction) + 0.5 * fraction)
+    _centerline(leaves, start, tip)
+    return leaves
+
+
 def make_tree_target(
     genome: TreeGenome,
     size: int = 16,
@@ -144,12 +201,19 @@ def make_tree_target(
     asymmetry = genome.value("asymmetry")
     allocation = _normalized(genome, "root_canopy_allocation")
     family_angle = style_phase % (2 * np.pi)
+    if genome.family == "conifer":
+        # Needles hide a conifer's branches: its crown is a cone of whorls instead.
+        leaves |= _conifer_crown(
+            trunk.shape, center, top, genome,
+            reach=base_length * 1.25,
+            fullness=_normalized(genome, "canopy_spread") * (0.75 + 0.25 * allocation),
+            sturdiness=thickness - 0.55,
+            shift=np.array((0.0, math.sin(family_angle), math.cos(family_angle))) * asymmetry * size * 0.08,
+        )
+        branch_count = 0
     for index in range(branch_count):
         level = (index + 1) / (branch_count + 1)
-        if genome.family == "conifer":
-            trunk_fraction = 0.25 + 0.7 * level
-            family_scale = 1.25 - 0.7 * level
-        elif genome.family == "broad_canopy":
+        if genome.family == "broad_canopy":
             trunk_fraction = 0.58 + 0.36 * level
             family_scale = 1.25
         elif genome.family == "weeping":

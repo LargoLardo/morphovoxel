@@ -209,11 +209,11 @@ def test_variation_refresh_handles_previously_disconnected_conifer_targets():
 def test_fixed_family_styles_reject_conflicting_limits_before_any_training(tmp_path, monkeypatch):
     from morphovoxel.training import trainer
     from morphovoxel.training.family import validate_family_styles
-    # At 12^3, this fixed conifer style has eight branch voxels; retrying
+    # At 12^3, this fixed branching style has eight branch voxels; retrying
     # or switching to it later cannot satisfy a nine-voxel minimum.
-    style = {"family_style_seeds": [1941611]}
+    style = {"family_style_seeds": [450000]}
     monkeypatch.setattr(trainer, "rollout", lambda *args, **kwargs: pytest.fail("training started before validation"))
-    with pytest.raises(ValueError, match="conifer style_seed=1941611.*8 branch voxels"):
+    with pytest.raises(ValueError, match="branching style_seed=450000.*8 branch voxels"):
         train({
             **style, "family_curriculum": "transition", "model_kind": "tree_family",
             "runs_root": str(tmp_path), "device": "cpu", "world_size": 12,
