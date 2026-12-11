@@ -147,40 +147,83 @@ four fixed styles (part of v2).
 
 ## Scaling to 32^3
 
-**Why thin branches vanished.** Tree height and branch, root and offset lengths scale
-with the grid size, but trunk, branch and leaf radii do not (`targets_3d.py`: radii
-come from the genes alone, with floors of 0.5-0.75 voxels). At 32^3 a tree is twice
-as long and just as many voxels thick, so its branches are proportionally half as
-thick and mostly one voxel wide. Soft Dice and IoU weight voxels equally, so a
-one-voxel branch costs little to lose, and one cell dropping below the alive
-threshold under stochastic updates cuts it off. Fixes, roughly in order of value:
+A follow-up study trained short weeping specialists at 32^3 (batch 4, 150-300
+updates, warm-started unless stated, 8 evaluation seeds) and measured cost, memory
+and sparse variants. Two other jobs shared the GPU, so every comparison ran back to
+back under the same load. Short runs show early trends, not converged accuracy.
+Scripts and logs are in the session's scratch space, not in the repo.
 
-1. **Done: proportional radii (target version 7).** Every radius, radius floor and
-   short voxel offset (the base's height above the floor, the spire tip, root depth)
-   now scales with `size / 16` above 16^3. Smaller grids keep the 16^3 values (radii
-   under half a voxel would not rasterize), and 16^3 targets are byte-identical, so
-   the benchmark is unchanged (a test pins their digest). Measured over 27 genomes against the 16^3
-   tree upscaled 2x, a 32^3 tree had 27% of its volume and overlapped it at IoU .13;
-   it now has 94% and IoU .59. The thinnest genome (all genes -1) reaches 61%, since
-   at 16^3 its 0.5-voxel radii rasterize to one-voxel lines, fatter than their radius.
-2. **Done, untested in training: `loss_weights.cldice`.** A soft-skeleton centreline
-   overlap (clDice). For typical trees, removing every branch costs 1.5-3x more under
-   it than under soft Dice, because branches are 15-29% of the volume but 24-63% of
-   the centreline. Erosion depth grows with the grid (3 rounds at 16^3, 6 at 32^3).
-   Off by default; it compiles for Metal training.
-3. Keep `steer_style` and `gene_modulation`; their effects do not depend on size.
+**Why thin branches vanished.** Lengths scale with the grid but radii did not, so at
+32^3 a tree was twice as long and just as many voxels thick: one-voxel branch paths
+2.6x longer (113 voxels against 44), in a tree filling 0.7% of the grid. One-voxel
+branches themselves are not the problem; at 16^3 every branch voxel is one wide and
+the model reproduces them at IoU .99. Nor is the loss: per-material `branch_dice`
+(weight 2) prices losing every branch at about 2.4 at both 16^3 and 32^3. The long
+thin paths fail in growth. After 150 updates on the old targets, half of the
+missing branch cells never joined the living region, and the tree split from about 7
+pieces at step 48 to 12-18 by step 256 (largest piece .47-.76 of the tree).
 
-**Why it is slow, and what helps.** A 32^3 grid has 8x the cells, and signals cross it
-one cell per step, so growth needs about twice the steps: roughly 16x the work per
-update, with smaller batches to fit memory. Levers:
+**Done in this change:**
 
-- *Skip empty space.* The share of cells that can change falls with resolution
-  (19.8% at 16^3; thin trees fill far less of a 32^3 grid), so sparse computation pays
-  off far more than at 16^3, where its ceiling is 1/0.198 = 5x. In PyTorch this means
-  processing only active blocks (for example 8^3 tiles that hold living cells).
-- *Fewer steps.* Grow coarse at 16^3, upsample, and refine at 32^3; or let cells read a
-  pooled coarse channel so signals cross the grid in fewer steps.
-- *Reduced precision* gains only about 10% on this GPU (6.1 vs 5.5 TFLOPS).
+1. **Proportional radii (target version 7).** Every radius, radius floor and short
+   voxel offset (the base's height above the floor, the spire tip, root depth) scales
+   with `size / 16` above 16^3. Smaller grids keep the 16^3 values (radii under half
+   a voxel would not rasterize), and 16^3 targets are byte-identical, so the benchmark
+   is unchanged (a test pins their digest). Against the 16^3 tree upscaled 2x (27
+   genomes), a 32^3 tree had 27% of its volume and overlapped it at IoU .13; it now
+   has 94% and IoU .59. The thinnest genome (all genes -1) reaches 61%: at 16^3 its
+   0.5-voxel radii rasterize to one-voxel lines, fatter than their radius. In
+   training, the tree held together: 3.4 pieces at step 256 (was 12-18), largest piece
+   .98, branch recall .71 (was .42-.52), peak IoU .41 (was .18-.20).
+2. **`loss_weights.cldice`, untested in training.** A soft-skeleton centreline overlap.
+   With radii scaled, the missing thin voxels are mostly living cells left at low
+   occupancy (only 12-16% are dead), which an occupancy-level centreline term
+   addresses. For typical trees, removing every branch costs 1.5-3x more under it
+   than under soft Dice (branches are 15-29% of the volume, 24-63% of the
+   centreline); `branch_dice` already prices whole branches, so its added value is on
+   partly faded ones. Erosion depth grows with the grid (3 rounds at 16^3, 6 at
+   32^3). Off by default; it compiles for Metal training.
+3. **Warm start from 16^3 weights.** A specialist accepts `initialize_from_checkpoint`
+   from a smaller-grid specialist (same architecture; fresh pool and optimizer). The
+   rule does not depend on grid size. At 150 updates: IoU .48-.50 against .14 from
+   scratch, which also overgrew 4x.
+
+**Cost, measured.** Per update 5.1x the 16^3 time at the same horizon (842 against
+166 ms on the shared GPU) and an estimated 8-10x with horizons doubled. Per
+cell-step the GPU is more efficient at 32^3 (41-57 against 84 ns). Memory is the
+limit: 590 B per cell-step, so batch 8 at doubled horizons needs about 25 GB, and
+about 11 fits Metal's 37.4 GB working set on an idle machine. 8,000 updates (batch
+8, doubled horizons) would take roughly 2 hours unshared, against 12.5 minutes at
+16^3 (estimate). A full tree is 20-23 cells from the seed (9-13 at 16^3).
+
+**Further levers, ranked by measured effect** (equal training time, about 133 s,
+radius-scaled targets):
+
+| Lever | IoU at step 96 | Largest piece, step 256 | Branch recall | Status |
+| --- | ---: | ---: | ---: | --- |
+| Grow from seed, doubled horizons (growth 48-96, persistence 32-64) | .48 / .50 | .81 / .90 | .74 / .71 | baseline |
+| Grow from seed, 16^3 horizons (24-48, 16-32) | .66 | 1.00 | .84 | config only |
+| Coarse-to-fine: grow at 16^3, upsample 2x, refine (16-32, 16-32) | .80 / .80 | 1.00 | .91 / .90 | not built |
+
+- *Keep the 16^3 horizons* (`rollout_steps: [24, 48]`, `persistence_steps:
+  [16, 32]`): +0.17 IoU at equal time, no code change. Fresh seeds finish growing
+  across several updates through the pool. Check long-rollout persistence before
+  relying on it.
+- *Coarse-to-fine*: the largest gain, +0.31 IoU at equal time and +0.25 at equal
+  updates, over two seeds, needing the scale-consistent targets above. But the 32^3
+  rule would never grow from one cell: pool seeding, validation, the benchmark, the
+  viewer and the web app would all need the two-stage growth. About 2-3 days;
+  regeneration and gene edits at 32^3 untested.
+- *Gradient checkpointing over steps*: peak memory 9.1 to 2.1 GB at +65-90% time,
+  with exactly the same loss and gradients when update masks are drawn up front.
+  Makes batch 8-32 practical. About half a day.
+- *Not worth it*: sparse computation in PyTorch (every exact variant ran between 14%
+  faster and 280% slower than dense; gathers on Metal cost about what they save, and
+  a weeping canopy fills the grid within 4-8 steps of padding), reduced precision as
+  a speed lever (memory -44%, speed unchanged, and bf16 gradients drift over 60 steps,
+  cosine .63 against fp32), and wider networks (+34-57% time without faster growth).
+- *Untested*: dilated perception or a pooled coarse channel. The trained 16^3 model
+  grows 1.6-2x slower than an ideal rule at fire rate .5, which bounds the saving.
 
 ## Speed ceiling
 

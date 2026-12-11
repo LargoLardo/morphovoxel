@@ -541,3 +541,22 @@ def test_cldice_is_opt_in_and_makes_lost_branches_cost_more_than_soft_dice():
     inside.requires_grad_()
     morphology_loss(inside, target, material, layout, {"cldice": 1.0})[1]["cldice"].backward()
     assert torch.isfinite(inside.grad).all() and inside.grad[:, 0].abs().sum() > 0
+
+
+def test_a_larger_grid_specialist_starts_from_a_smaller_ones_weights(tmp_path):
+    config = {
+        "runs_root": str(tmp_path), "device": "cpu", "materials": 4, "hidden_channels": 1,
+        "batch_size": 2, "pool_size": 2, "fire_rate": 1, "iterations": 1,
+        "rollout_steps": 1, "persistence_steps": 1, "validation_steps": 0, "model_kind": "tree_specialist",
+    }
+    small = train({**config, "run_name": "small", "world_size": 12})
+    source = small / "checkpoints/latest.pt"
+    # Learning rate 0 keeps the loaded weights, so they can be compared exactly.
+    large = train({**config, "run_name": "large", "world_size": 16, "learning_rate": 0.0,
+                   "initialize_from_checkpoint": str(source)})
+    loaded = torch.load(large / "checkpoints/latest.pt", map_location="cpu", weights_only=False)["model"]
+    for name, value in torch.load(source, map_location="cpu", weights_only=False)["model"].items():
+        torch.testing.assert_close(loaded[name], value)
+    with pytest.raises(Exception, match="hidden_layers|width|shape|size"):
+        train({**config, "run_name": "wider", "world_size": 16, "model_width": 8,
+               "initialize_from_checkpoint": str(source)})

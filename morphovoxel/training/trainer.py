@@ -396,9 +396,13 @@ def train(config: dict) -> Path:
     weight_source = config.get("initialize_from_checkpoint")
     if sum(bool(config.get(key)) for key in ("resume", "initialize_from_specialist", "initialize_from_checkpoint")) > 1:
         raise ValueError("choose only one of resume, initialize_from_specialist, or initialize_from_checkpoint")
-    if weight_source:
-        if not tree_conditioned:
-            raise ValueError("initialize_from_checkpoint is only valid for tree-family training")
+    if weight_source and not tree_conditioned:
+        # A specialist's rule does not depend on the grid size, so a larger-grid
+        # specialist can start from a smaller one's weights: same architecture,
+        # fresh pool, optimizer and schedule.
+        load_checkpoint(weight_source, model, map_location=device, expected_model_kind="tree_specialist")
+        LOGGER.info("Initialized specialist weights from %s; starting a fresh pool and optimizer", weight_source)
+    elif weight_source:
         initialize_tree_family(weight_source, model, deepen=bool(config.get("deepen_initialization", False)))
         LOGGER.info("Initialized family weights from %s; starting a fresh curriculum and optimizer", weight_source)
     if initialize_from:
