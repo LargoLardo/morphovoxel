@@ -217,11 +217,32 @@ radius-scaled targets):
 - *Gradient checkpointing over steps*: peak memory 9.1 to 2.1 GB at +65-90% time,
   with exactly the same loss and gradients when update masks are drawn up front.
   Makes batch 8-32 practical. About half a day.
-- *Not worth it*: sparse computation in PyTorch (every exact variant ran between 14%
-  faster and 280% slower than dense; gathers on Metal cost about what they save, and
-  a weeping canopy fills the grid within 4-8 steps of padding), reduced precision as
-  a speed lever (memory -44%, speed unchanged, and bf16 gradients drift over 60 steps,
-  cosine .63 against fp32), and wider networks (+34-57% time without faster growth).
+- *Active blocks, prototyped (not in the repo)*: each step, list the 4^3 blocks that
+  hold living cells on the GPU in a fixed-length list (no CPU wait), compute
+  neighbour readings only for listed blocks (torch.compile fuses the stencil into the
+  gather), run the network only there, and scatter back. Exact, since cells outside
+  the living region have their update zeroed anyway (gradients agree to 3e-7). One
+  training update on the idle GPU, the study's 32^3 model and a pool-like batch:
+
+  | 32^3 setting | Dense | 4^3 blocks | Speed | Activation memory |
+  | --- | ---: | ---: | ---: | ---: |
+  | batch 4, 60 steps | 398 ms | 270 ms | 1.48x | 3.9 to 0.93 GB (0.24x) |
+  | batch 8, 60 steps | 797 ms | 602 ms | 1.32x | 7.8 to 1.95 GB (0.25x) |
+  | batch 4, 120 steps | 724 ms | 533 ms | 1.36x | 7.8 to 1.87 GB (0.24x) |
+
+  Unfused, the same blocks ran 22-29% slower than dense: copying the whole grid's
+  readings into block order cost more than the skipped work. 2^3 blocks save the
+  most memory (0.16x) but run 5-13% slower; 8^3 blocks are about as fast as dense at
+  0.52x memory. At 16^3 it does not pay (the tree fills 53% of the 4^3 blocks; 0.93x
+  speed at 0.6x memory). Compared with gradient checkpointing (4.4x less memory, 65-90%
+  slower), blocks give about as much memory back while running faster, and the two
+  combine. Not yet covered: the trainer's paired and persistence rollouts, a running
+  list-length estimate with a dense rerun on overflow, and other tree families.
+- *Not worth it*: the earlier sparse variants (per-cell gathers and halo tiles, 14%
+  faster to 280% slower; refreshing the active set less often than every step pads
+  it to most of the grid), reduced precision as a speed lever (memory -44%, speed
+  unchanged, and bf16 gradients drift over 60 steps, cosine .63 against fp32), and
+  wider networks (+34-57% time without faster growth).
 - *Untested*: dilated perception or a pooled coarse channel. The trained 16^3 model
   grows 1.6-2x slower than an ideal rule at fire rate .5, which bounds the saving.
 

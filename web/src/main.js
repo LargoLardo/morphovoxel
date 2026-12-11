@@ -811,7 +811,8 @@ function showFacing() {
 function describeModel() {
   const model = app.manifest.models[app.family];
   $('facing-field').hidden = !model.steer;
-  const weights = model.layers.reduce((sum, layer) => sum + layer.in * layer.out + layer.out, 0);
+  const scale = model.gene_scale ? model.layers[0].out * (model.layers[0].in - app.manifest.channels * 5 + 1) : 0;
+  const weights = model.layers.reduce((sum, layer) => sum + layer.in * layer.out + layer.out, scale);
   const shape = [model.layers[0].in, ...model.layers.map((layer) => layer.out)].join(' → ');
   const bench = model.benchmark;
   const facts = [

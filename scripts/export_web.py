@@ -22,12 +22,14 @@ from morphovoxel.lab import LabSession
 from morphovoxel.model_3d import NeuralCA3D
 
 ROOT = Path(__file__).resolve().parents[1]
-# The best checkpoint per family on the fixed benchmark, preferring runs where no seed died.
+# Steered, gene-modulated models (configs/tree_family_v3.yaml settings), one per family
+# from that family's specialist; each beat the previously published model on gene
+# response and shape IoU (reports/architecture.md). The Facing slider turns them.
 DEFAULT_MODELS = {
-    "weeping": "runs/ABL_live_s0",
-    "conifer": "runs/ABL_conifer_pair_on_s2",
-    "broad_canopy": "runs/ABL_broad_canopy_pair_on_s1",
-    "branching": "runs/ABL_branching_pair_on_s0",
+    "weeping": "runs/WEB_weeping_s0",
+    "conifer": "runs/WEB_conifer_s0",
+    "broad_canopy": "runs/WEB_broad_canopy_s0",
+    "branching": "runs/WEB_branching_s0",
 }
 # 2: models may carry `steer` (style-steered perception, which the app's orientation
 # turns) and `gene_scale` (the first layer's genome-dependent scale).

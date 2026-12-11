@@ -205,11 +205,11 @@
       <div class="cards">
         <article data-tone="tree">
           <h3>One cell, one rule</h3>
-          <p>The tree starts as one cell in a 16×16×16 grid. Each step, every living cell looks at its neighbours and runs the same small network, about 6,000 weights, to update itself. No cell sees the whole tree.</p>
+          <p>The tree starts as one cell in a 16×16×16 grid. Each step, every living cell looks at its neighbours and runs the same small network, about 7,000 weights, to update itself. No cell sees the whole tree.</p>
         </article>
         <article data-tone="genes">
           <h3>Genes steer the rule</h3>
-          <p>Every cell receives the same genome: a tree type, eight shape genes and a style seed. The network learned what each gene does by growing pairs of trees that differ in one gene.</p>
+          <p>Every cell receives the same genome: a tree type, eight shape genes and a style seed. The network learned what each gene does by growing pairs of trees that differ in one gene. Cells read directions relative to the way the tree faces, so the Facing slider turns the whole tree.</p>
         </article>
         <article data-tone="damage">
           <h3>Damage and repair</h3>
@@ -217,7 +217,7 @@
         </article>
         <article data-tone="compute">
           <h3>Runs on your device</h3>
-          <p>The trained weights download once, about 130 KB. Then every step runs on your own GPU through WebGPU, or in JavaScript where WebGPU is missing. No server does any work.</p>
+          <p>The trained weights download once, about 150 KB. Then every step runs on your own GPU through WebGPU, or in JavaScript where WebGPU is missing. No server does any work.</p>
         </article>
       </div>
       <div class="legend" aria-label="Colour key">
