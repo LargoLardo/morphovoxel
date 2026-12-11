@@ -109,6 +109,9 @@ def detail(session: LabSession, *, source_steps: int, values: tuple[float, ...],
                     fresh_occ, fresh_mat = fresh[index, 0], fresh[index, material].argmax(0)
                     # The network's own gene effect: voxels where its fresh base and fresh edit differ.
                     model_changed = _changed(fresh_base_occ, fresh_base_mat, fresh_occ, fresh_mat)
+                    # Split the change into voxels to grow, to clear, and to recolour.
+                    parts = {"add": (target > .5) & (base_target <= .5), "remove": (base_target > .5) & (target <= .5),
+                             "recolour": changed & (target > .5) & (base_target > .5)}
                     pre = _correct(before_occ, before_mat, target, target_materials)
                     fresh_correct = _correct(fresh_occ, fresh_mat, target, target_materials)
                     row = dict(family=base.family, style=style, fire_seed=fire_seed, gene=gene, value=value,
@@ -119,12 +122,18 @@ def detail(session: LabSession, *, source_steps: int, values: tuple[float, ...],
                                pre_edit=float(pre[changed].mean()) if edited else None,
                                fresh_iou=_iou(fresh_occ > .5, target > .5),
                                fresh_edit=float(fresh_correct[changed].mean()) if edited else None,
+                               **{f"{part}_voxels": int(voxels.sum()) for part, voxels in parts.items()},
+                               **{f"pre_{part}": float(pre[voxels].mean()) if voxels.any() else None for part, voxels in parts.items()},
+                               **{f"fresh_{part}": float(fresh_correct[voxels].mean()) if voxels.any() else None
+                                  for part, voxels in parts.items()},
                                fresh_volume=int((fresh_occ > .5).sum()), before_volume=int((before_occ > .5).sum()))
                     for horizon, snapshot in snapshots.items():
                         occ, mat = snapshot[index, 0], snapshot[index, material].argmax(0)
                         correct = _correct(occ, mat, target, target_materials)
                         row[f"iou@{horizon}"] = _iou(occ > .5, target > .5)
                         row[f"edit@{horizon}"] = float(correct[changed].mean()) if edited else None
+                        for part, voxels in parts.items():
+                            row[f"{part}@{horizon}"] = float(correct[voxels].mean()) if voxels.any() else None
                         row[f"base_iou@{horizon}"] = _iou(occ > .5, base_target > .5)
                         row[f"vs_fresh@{horizon}"] = _iou(occ > .5, fresh_occ > .5)
                         matches = (((occ > .5) == (fresh_occ > .5)) & ((fresh_occ <= .5) | (mat == fresh_mat)))
@@ -138,6 +147,12 @@ def detail(session: LabSession, *, source_steps: int, values: tuple[float, ...],
                     row["undo_edit"] = float(undo_correct[changed].mean()) if edited else None
                     rows.append(row)
     return rows
+
+
+def _ratio(pairs):
+    """Summed live gain over summed fresh gain; None when fresh growth gains nothing."""
+    denominator = sum(b for _, b in pairs)
+    return float(sum(a for a, _ in pairs) / denominator) if denominator > 0 else None
 
 
 def summarize(rows: list[dict], horizons=HORIZONS) -> dict:
@@ -155,18 +170,21 @@ def summarize(rows: list[dict], horizons=HORIZONS) -> dict:
                **{f"edit@{h}": mean(f"edit@{h}") for h in horizons},
                **{f"iou@{h}": mean(f"iou@{h}") for h in horizons},
                **{f"model_match@{h}": mean(f"model_match@{h}") for h in horizons},
+               **{f"{kind}{part}": mean(f"{kind}{part}") for part in ("add", "remove", "recolour")
+                  for kind in ("pre_", "fresh_")},
+               **{f"{part}@{last}": mean(f"{part}@{last}") for part in ("add", "remove", "recolour")},
                "undo_iou": mean("undo_iou"), "undo_vs_before": mean("undo_vs_before"), "undo_edit": mean("undo_edit"),
                "control_iou": mean(f"iou@{last}", control), "control_undo_iou": mean("undo_iou", control),
                "source_iou": mean("source_iou", control)}
     gain = [(r[f"edit@{last}"] - r["pre_edit"], r["fresh_edit"] - r["pre_edit"]) for r in edits]
-    summary["reproduced"] = float(sum(a for a, _ in gain) / max(1e-9, sum(b for _, b in gain)))
+    summary["reproduced"] = _ratio(gain)
     per_gene = {}
     for gene in dict.fromkeys(r["gene"] for r in edits):
         found = [r for r in edits if r["gene"] == gene]
         per_gene[gene] = {key: mean(key, found) for key in (
             "pre_edit", f"edit@{last}", "fresh_edit", f"iou@{last}", "fresh_iou", f"model_match@{last}", "undo_iou")}
         g = [(r[f"edit@{last}"] - r["pre_edit"], r["fresh_edit"] - r["pre_edit"]) for r in found]
-        per_gene[gene]["reproduced"] = float(sum(a for a, _ in g) / max(1e-9, sum(b for _, b in g)))
+        per_gene[gene]["reproduced"] = _ratio(g)
         per_gene[gene]["edited_voxels"] = float(np.mean([r["edited_voxels"] for r in found]))
     summary["per_gene"] = per_gene
     return summary
