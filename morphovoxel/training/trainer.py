@@ -78,6 +78,26 @@ def _step_range(value, default: tuple[int, int]) -> tuple[int, int]:
     return minimum, maximum
 
 
+TRANSITION_MIX_DEFAULT = {"neutral": .25, "variation": .25, "hold": .25, "edit": .25}
+
+
+def _transition_mix(config: dict) -> tuple[float, float, float]:
+    """Cumulative thresholds (neutral, +variation, +hold) for gene-transition batches.
+
+    A batch whose draw reaches the last threshold is a live edit. The default is a
+    quarter each, the original split, and draws the same batches."""
+    mix = config.get("transition_batch_mix")
+    if mix is None:
+        mix = TRANSITION_MIX_DEFAULT
+    if not isinstance(mix, dict) or set(mix) - set(TRANSITION_MIX_DEFAULT):
+        raise ValueError("transition_batch_mix maps neutral, variation, hold and edit to fractions")
+    values = {name: float(mix.get(name, 0.)) for name in TRANSITION_MIX_DEFAULT}
+    if any(not 0 <= value <= 1 for value in values.values()) or abs(sum(values.values()) - 1) > 1e-6 or not values["edit"]:
+        raise ValueError("transition_batch_mix fractions must be within [0, 1], sum to 1, and include edits")
+    neutral = values["neutral"]
+    return neutral, neutral + values["variation"], neutral + values["variation"] + values["hold"]
+
+
 def _gradient_accumulation_steps(config: dict) -> int:
     enabled = config.get("gradient_accumulation", False)
     value = config.get("gradient_accumulation_steps", 1)
@@ -555,6 +575,16 @@ def train(config: dict) -> Path:
     minimum, maximum = _step_range(config.get("rollout_steps"), (8, 16))
     persistence_value = config.get("persistence_steps", config.get("stability_steps", 0))
     persistence_minimum, persistence_maximum = _step_range(persistence_value, (0, 0))
+    # Gene-transition options: the batch mix, and growth/persistence horizons after a
+    # live edit (by default the ordinary ranges).
+    transition_mix = (.25, .5, .5)  # family transitions: every transition batch is a switch
+    if config.get("family_curriculum") == "gene_transition":
+        transition_mix = _transition_mix(config)
+    elif config.get("transition_batch_mix") is not None or config.get("transition_edit_rollout_steps") is not None \
+            or config.get("transition_edit_persistence_steps") is not None:
+        raise ValueError("transition_batch_mix and transition_edit_* horizons require the gene_transition curriculum")
+    edit_minimum, edit_maximum = _step_range(config.get("transition_edit_rollout_steps"), (minimum, maximum))
+    edit_persistence = _step_range(config.get("transition_edit_persistence_steps"), (persistence_minimum, persistence_maximum))
     configured_horizon_limit = config.get("differentiable_step_limit")
     if isinstance(configured_horizon_limit, bool):
         raise ValueError("differentiable_step_limit must be a positive integer")
@@ -562,7 +592,7 @@ def train(config: dict) -> Path:
     if tree_conditioned:
         _guard_tree_family_cuda_memory(
             device=device, world_size=size, batch_size=batch,
-            rollout_maximum=maximum, persistence_maximum=persistence_maximum,
+            rollout_maximum=max(maximum, edit_maximum), persistence_maximum=max(persistence_maximum, edit_persistence[1]),
             differentiable_step_limit=differentiable_step_limit,
         )
     validation_steps = int(config.get("validation_steps", 256 if tree_conditioned else 0))
@@ -840,15 +870,16 @@ def train(config: dict) -> Path:
             write_json(run / "metrics" / "retention_baseline.json", guard)
         context = None
         batch_kind = "transition"
+        neutral_cut, variation_cut, hold_cut = transition_mix
         if transition_training:
             choice = random.random()
-            batch_kind = "neutral" if choice < .25 else "variation" if choice < .5 else "transition"
+            batch_kind = "neutral" if choice < neutral_cut else "variation" if choice < variation_cut else "transition"
         elif rehearsal_active and base_rehearsal and micro_step % 4 == 0:
             batch_kind = "neutral"
         transition_batch = transition_training and batch_kind == "transition"
         # Gene edits share a pool with holds: continue the edited state before
         # asking it to switch again. Base/ordinary variation pools stay separate.
-        transition_edit = transition_batch and (current_stage != "gene_transition" or choice >= .75)
+        transition_edit = transition_batch and (current_stage != "gene_transition" or choice >= hold_cut)
         active_pool = replay_pools.get(batch_kind, pool)
         sampling_options = ({"genome_span": curriculum["genome_span"],
                              "environment_span": curriculum["environment_span"] if context_channels else 0.0,
@@ -971,8 +1002,10 @@ def train(config: dict) -> Path:
                 raise RuntimeError("tree-family training requires its paired state pool")
             genomes = None
             target, material, context = specialist_target, specialist_material, specialist_context
+        gene_edit = transition_edit and current_stage == "gene_transition"
         steps, persistence_steps = _training_horizons(
-            (minimum, maximum), (persistence_minimum, persistence_maximum), differentiable_step_limit,
+            (edit_minimum, edit_maximum) if gene_edit else (minimum, maximum),
+            edit_persistence if gene_edit else (persistence_minimum, persistence_maximum), differentiable_step_limit,
         )
         basic_batch = (current_stage == "basics" or (current_stage == "transition" and transition_batch)
                        or (rehearsal_active and (batch_kind == "neutral" or
