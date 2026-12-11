@@ -30,6 +30,12 @@ ARMS = {
     "gt_lowlr": {"family_curriculum": "gene_transition", "learning_rate": 1e-4},
     # Variation continued alone, same budget: separates edit training from extra updates.
     "var": {"family_curriculum": "variation"},
+    # Longer growth and persistence after each edit (ordinary batches keep 24-48 / 16-32).
+    "gt_long": {"family_curriculum": "gene_transition", "transition_edit_rollout_steps": [48, 96],
+                "transition_edit_persistence_steps": [32, 64]},
+    # Twice the live edits, no holds; base and variation rehearsal unchanged.
+    "gt_edit50": {"family_curriculum": "gene_transition",
+                  "transition_batch_mix": {"neutral": .25, "variation": .25, "hold": 0., "edit": .5}},
 }
 
 
