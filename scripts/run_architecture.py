@@ -3,13 +3,17 @@
     .venv/bin/python scripts/run_architecture.py              # seed 0
     .venv/bin/python scripts/run_architecture.py --seeds 0 1 2
 
-Every arm is the ablations' pair_on recipe (configs/tree_family.yaml, variation
-curriculum, 8,000 updates) from runs/ABL_specialist, and starts as exactly that
-specialist's rule, so only the architecture differs:
+Every arm trains 8,000 updates from runs/ABL_specialist and starts as (exactly, or for
+steered arms within a 7e-5 rad turn) that specialist's rule. Unless marked v2, an arm
+is the ablations' pair_on recipe (configs/tree_family.yaml, variation curriculum):
 
-  current    genes shift each first-layer unit (the published model)
-  modulated  genes also scale each first-layer unit (gene_modulation: true)
-  deeper     a second 64-unit hidden layer, inserted as the identity (hidden_layers: [64, 64])
+  current            genes shift each first-layer unit (the published model)
+  modulated          genes also scale each first-layer unit (gene_modulation: true)
+  deeper             a second 64-unit hidden layer, inserted as the identity
+  steered            gradients read in the frame the style turns the tree to (steer_style: true)
+  steered_modulated  both of the above
+  v2                 configs/tree_family_v2.yaml: the six opt-in training fixes
+  combined           v2 + steer_style + gene_modulation + state_clamp
 
 Runs are runs/ARCH_<arm>_s<seed>. Finished steps are skipped and an interrupted run
 resumes from its latest checkpoint. Writes runs/ARCHITECTURE/summary.md, with paired
@@ -32,17 +36,25 @@ from morphovoxel.config import load_config  # noqa: E402
 from morphovoxel.metrics import paired_bootstrap_interval  # noqa: E402
 
 ROOT = ablations.ROOT
-ARMS = {
-    "current": {},
-    "modulated": {"gene_modulation": True},
-    "deeper": {"hidden_layers": [64, 64], "deepen_initialization": True},
+ARMS = {  # arm: (recipe, changes)
+    "current": ("pair_on", {}),
+    "modulated": ("pair_on", {"gene_modulation": True}),
+    "deeper": ("pair_on", {"hidden_layers": [64, 64], "deepen_initialization": True}),
+    "steered": ("pair_on", {"steer_style": True}),
+    "steered_modulated": ("pair_on", {"steer_style": True, "gene_modulation": True}),
+    "v2": ("v2", {}),
+    "combined": ("v2", {"steer_style": True, "gene_modulation": True, "state_clamp": True}),
 }
 METRICS = ("gene_response", "mean_iou", "worst_iou", "base_iou_style42", "dead_cases", "max_state", "mean_drift")
 
 
-def base_config() -> dict:
-    config = load_config(ROOT / "configs/tree_family.yaml")
-    config.update(family_curriculum="variation", initialize_from_checkpoint=ablations.SPECIALIST, live_preview=False)
+def base_config(recipe: str) -> dict:
+    if recipe == "v2":
+        config = load_config(ROOT / "configs/tree_family_v2.yaml")
+    else:
+        config = load_config(ROOT / "configs/tree_family.yaml")
+        config.update(family_curriculum="variation")
+    config.update(initialize_from_checkpoint=ablations.SPECIALIST, live_preview=False)
     return config
 
 
@@ -55,8 +67,8 @@ def interval(arm: list[Path], current: list[Path], field: str) -> str:
     return f"{mean:+.3f} [{low:+.3f}, {high:+.3f}]"
 
 
-def summarize(seeds: list[int]) -> str:
-    runs = {arm: [ROOT / "runs" / f"ARCH_{arm}_s{seed}" for seed in seeds] for arm in ARMS}
+def summarize(seeds: list[int], arms: list[str]) -> str:
+    runs = {arm: [ROOT / "runs" / f"ARCH_{arm}_s{seed}" for seed in seeds] for arm in arms}
     lines = [f"# Gene-conditioning architectures (weeping, seeds {', '.join(map(str, seeds))})", "",
              "| Arm | Weights | Minutes | " + " | ".join(METRICS) + " |",
              "| --- | ---: | ---: | " + " | ".join("---:" for _ in METRICS) + " |"]
@@ -69,33 +81,36 @@ def summarize(seeds: list[int]) -> str:
             f"{np.mean([values[key] for values in measured]):.3f}" for key in METRICS) + " |")
     lines += ["", "Differences from `current` (arm − current), paired over benchmark cases:", "",
               "| Arm | Gene response | Shape IoU |", "| --- | ---: | ---: |"]
-    for arm in ARMS:
+    for arm in arms:
         if arm != "current":
             lines.append(f"| `{arm}` | {interval(runs[arm], runs['current'], 'gene_response')} | "
                          f"{interval(runs[arm], runs['current'], 'iou')} |")
-    lines += ["", "Gene response per gene:", "", "| Gene | " + " | ".join(f"`{arm}`" for arm in ARMS) + " |",
-              "| --- | " + " | ".join("---:" for _ in ARMS) + " |"]
+    lines += ["", "Gene response per gene:", "", "| Gene | " + " | ".join(f"`{arm}`" for arm in arms) + " |",
+              "| --- | " + " | ".join("---:" for _ in arms) + " |"]
     per_gene = {arm: [ablations.gene_responses(run) for run in found] for arm, found in runs.items()}
     for gene in per_gene["current"][0]:
         lines.append(f"| {gene} | " + " | ".join(
-            f"{np.mean([values[gene] for values in per_gene[arm]]):.3f}" for arm in ARMS) + " |")
+            f"{np.mean([values[gene] for values in per_gene[arm]]):.3f}" for arm in arms) + " |")
     return "\n".join(lines) + "\n"
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--seeds", nargs="+", type=int, default=[0])
+    parser.add_argument("--arms", nargs="+", choices=list(ARMS), default=list(ARMS),
+                        help="arms to train (finished runs are reused); current is always included")
     args = parser.parse_args()
+    arms = ["current", *[arm for arm in args.arms if arm != "current"]]
     configs = ROOT / "runs/ARCHITECTURE/configs"
     configs.mkdir(parents=True, exist_ok=True)
-    base = base_config()
     for seed in args.seeds:
-        for arm, change in ARMS.items():
+        for arm in arms:
+            recipe, change = ARMS[arm]
             run = ROOT / "runs" / f"ARCH_{arm}_s{seed}"
-            ablations.train(run, {**base, **change, "seed": seed}, configs)
+            ablations.train(run, {**base_config(recipe), **change, "seed": seed}, configs)
             values = ablations.measure(run)
             print(f"ARCH {run.name}: " + ", ".join(f"{key}={values[key]:.3f}" for key in METRICS), flush=True)
-    summary = summarize(args.seeds)
+    summary = summarize(args.seeds, arms)
     (ROOT / "runs/ARCHITECTURE/summary.md").write_text(summary)
     print(summary, flush=True)
 

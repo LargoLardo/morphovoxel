@@ -79,8 +79,8 @@ def export_model(run: Path, family: str) -> dict:
     model = session.model
     if not isinstance(model, NeuralCA3D) or model.context_channels:
         raise ValueError(f"{run.name}: the web app runs single-family gene models without environment context")
-    if model.gene_modulation:
-        raise ValueError(f"{run.name}: the web app does not run gene-modulated models yet (gene_modulation: true)")
+    if model.gene_modulation or model.steer_style or model.state_clamp is not None:
+        raise ValueError(f"{run.name}: the web app does not run gene_modulation, steer_style or state_clamp models yet")
     if session.active_tree_genome is None or session.active_tree_genome.family != family:
         raise ValueError(f"{run.name} is not a {family} model")
     trained = [spec.name for spec in TREE_GENE_SPECS

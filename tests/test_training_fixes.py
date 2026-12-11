@@ -400,7 +400,7 @@ def test_architecture_options_train_and_reopen_for_the_benchmark(small_variation
         spec = importlib.util.spec_from_file_location("export_web", ROOT / "scripts/export_web.py")
         export_web = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(export_web)
-        with pytest.raises(ValueError, match="gene-modulated"):
+        with pytest.raises(ValueError, match="does not run gene_modulation"):
             export_web.export_model(run, "weeping")
 
 
@@ -409,3 +409,63 @@ def test_without_deepening_a_run_keeps_its_specialists_layers(small_variation):
 
     run = train({**small_variation, "run_name": "arch", "hidden_layers": [8, 8]})
     assert list(LabSession.from_run(run, requested_device="cpu").model.hidden_layers) == [8]
+
+
+@pytest.mark.parametrize("family_model", [False, True])
+def test_steered_models_grow_a_quarter_turned_style_as_the_turned_tree(family_model):
+    from morphovoxel.model_3d import TreeFamilyNCA3D
+
+    torch.manual_seed(0)
+    if family_model:
+        model = TreeFamilyNCA3D(13, 16, 15, 0.5, 0, 4, hidden_layers=[16], steer_style=True)
+    else:
+        model = NeuralCA3D(13, 16, 15, 0.5, 0, hidden_layers=[16], steer_style=True)
+    with torch.no_grad():
+        for parameter in model.parameters():
+            parameter.normal_(0, 0.2)
+        if not family_model:
+            model.update[0].weight[:, 65:] = 0  # only the frame differs between the two styles
+    state = torch.zeros(2, 13, 12, 12, 12)
+    state[:, :, 4:9, 3:10, 4:8] = torch.rand(2, 13, 5, 7, 4)
+    genome = torch.zeros(2, 15)
+    genome[:, 0] = 1
+    turned_genome = genome.clone()
+    genome[:, -1] = 1          # style phase 0: (sin, cos) = (0, 1)
+    turned_genome[:, -2] = 1   # phase pi/2, which the target generator turns from +x to +y
+    fire = torch.rand(2, 1, 12, 12, 12) < 0.5
+    turn = lambda tensor: torch.rot90(tensor, -1, dims=(3, 4))  # +x to +y
+    if family_model:  # its FiLM sees the style inputs too; zero it so only the frame differs
+        with torch.no_grad():
+            for film in model.film:
+                film.weight.zero_()
+    expected = turn(model(state, genome, fire_mask=fire))
+    torch.testing.assert_close(model(turn(state), turned_genome, fire_mask=turn(fire)), expected, rtol=0, atol=1e-5)
+
+
+def test_steering_with_no_style_and_clamping_within_bounds_change_nothing():
+    torch.manual_seed(1)
+    plain = NeuralCA3D(13, 16, 15, 0.5, 0, hidden_layers=[16])
+    options = NeuralCA3D(13, 16, 15, 0.5, 0, hidden_layers=[16], steer_style=True, state_clamp=4.0)
+    options.load_state_dict(plain.state_dict())
+    state = torch.rand(2, 13, 8, 8, 8) * 0.5
+    genome = torch.zeros(2, 15)  # a zero (sin, cos) pair: no rotation, as in specialist conversion
+    fire = torch.rand(2, 1, 8, 8, 8) < 0.5
+    from morphovoxel.model_3d import _clamp_state
+
+    # Steering does nothing without a style; the clamp only clips what the plain rule produced.
+    torch.testing.assert_close(options(state, genome, fire_mask=fire), _clamp_state(plain(state, genome, fire_mask=fire), 4.0))
+    huge = torch.zeros(1, 13, 6, 6, 6)
+    huge[:, :, 2:4, 2:4, 2:4] = 50
+    stepped = options(huge, torch.zeros(1, 15), fire_mask=torch.ones(1, 1, 6, 6, 6, dtype=torch.bool))
+    assert stepped[:, 0].min() >= 0 and stepped[:, 0].max() <= 1 and stepped[:, 1:].abs().max() <= 4
+    with pytest.raises(ValueError, match="state_clamp"):
+        NeuralCA3D(13, 16, 15, 0.5, 0, state_clamp=0.0)
+
+
+def test_steered_clamped_runs_train_and_reopen_for_the_benchmark(small_variation):
+    from morphovoxel.lab import LabSession
+
+    run = train({**small_variation, "run_name": "steered", "steer_style": True, "state_clamp": True,
+                 "gene_modulation": True})
+    model = LabSession.from_run(run, requested_device="cpu", requested_checkpoint="latest.pt").model
+    assert model.steer_style and model.state_clamp == 4.0 and model.gene_modulation

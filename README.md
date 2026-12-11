@@ -193,6 +193,8 @@ The input checkpoint sets the scope: a specialist trains only its tree type, and
 | `damage_scale: organism` | damage severity is a share of the tree, not the grid; the regeneration and environment presets set it |
 | `gene_modulation: true` | genes also scale each first-layer unit instead of only shifting it; starts as exactly the input specialist (gene models only; the web app cannot run these yet) |
 | `hidden_layers: [64, 64]`, `deepen_initialization: true` | start a deeper gene model from a one-layer specialist; the added layer begins as the identity |
+| `steer_style: true` | cells read x/y gradients in the frame their style turns the tree to, so one rule grows every orientation (exact for quarter turns); the four fixed styles and both benchmark styles are quarter turns of each other |
+| `state_clamp: true` | clamps occupancy to [0, 1] and other channels to ±`state_limit` after every step, so the state-bounds and occupancy-range gates hold by construction |
 
 ## Evaluation
 
@@ -211,7 +213,7 @@ Add `--confirmation` to score the held-out confirmation seeds instead. Use them 
 
 - `scripts/run_ablations.py` trains and scores the ablation study one run at a time, resuming where it stopped. It writes `runs/ABLATIONS/summary.md` with paired bootstrap confidence intervals and a count of dead seeds. For arms with dead seeds, it also compares only the cases where both trees survived. [reports/ablations.md](reports/ablations.md) is a snapshot of that summary.
 - `scripts/render_growth.py runs/<run> out.png` renders a growth strip like the one at the top of this page.
-- `scripts/run_architecture.py` compares gene conditioning at the same budget on the weeping tree: the published model, `gene_modulation`, and a deepened `[64, 64]` network, all from `runs/ABL_specialist` with the `pair_on` recipe. It writes `runs/ARCHITECTURE/summary.md` with paired intervals against the published model.
+- `scripts/run_architecture.py` compares architectures at the same budget on the weeping tree, all from `runs/ABL_specialist`: the published model, `gene_modulation`, a deepened `[64, 64]` network, `steer_style` (alone and with modulation), the v2 recipe, and v2 with steering, modulation and the state clamp (`--arms` picks a subset). It writes `runs/ARCHITECTURE/summary.md` with paired intervals against the published model.
 - `scripts/run_v2.py` trains [`configs/tree_family_v2.yaml`](configs/tree_family_v2.yaml) once per tree family, then benchmarks each run. That config is the `pair_on` recipe plus six opt-in fixes aimed at the failing gates: a state penalty on every rollout step (`state_trajectory_weight`), base rehearsal across all fixed styles (`base_rehearsal_style_seeds`), an overgrowth loss relative to the target's size (`loss_weights.relative_volume`), a longer stretch on the final curriculum mix (`curriculum_hold_iterations`), pooled states that live long enough to reach the benchmark's 1,024 steps (`fresh_fraction: 0.0625`; at 0.25 every state was reseeded by about step 300), and a pair loss averaged only over pairs whose targets differ (`counterfactual_pair_mean: informative`). It has not been run yet. It cannot pass the occupancy gate, which needs a hard clamp in the model.
 
 ## GPU guidance

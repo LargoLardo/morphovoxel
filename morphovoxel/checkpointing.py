@@ -450,13 +450,17 @@ def _verify_specialist_conversion(source: NeuralCA3D, destination: torch.nn.Modu
     if isinstance(destination, TreeFamilyNCA3D):
         genome[:, 0] = 1
     source_fire, destination_fire = source.fire_rate, destination.fire_rate
+    # The clamp is a deliberate change to the rule, not part of the weight transfer.
+    clamp = getattr(destination, "state_clamp", None)
     try:
         source.fire_rate = destination.fire_rate = 1.0
+        destination.state_clamp = None
         with torch.no_grad():
             expected = source(state, context=source_context)
             actual = destination(state, genome, destination_context)
     finally:
         source.fire_rate, destination.fire_rate = source_fire, destination_fire
+        destination.state_clamp = clamp
     if not torch.allclose(expected, actual, rtol=1e-5, atol=1e-6):
         difference = float((expected - actual).abs().max())
         raise CheckpointCompatibilityError(

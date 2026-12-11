@@ -17,7 +17,7 @@ from ..config import save_config
 from ..environment import ENVIRONMENT_CHANNELS, ENVIRONMENT_SCHEMA_VERSION, EnvironmentSpec, environment_context_batch
 from ..genomes import FAMILY_GENE_NAMES, ENVIRONMENT_GENE_NAMES, TREE_FAMILIES, TREE_GENE_SPECS, TREE_GENOME_VERSION, TreeGenome, tree_genome_tensor
 from ..metrics import morphology_metrics
-from ..model_3d import NeuralCA3D, TreeFamilyNCA3D
+from ..model_3d import NeuralCA3D, TreeFamilyNCA3D, model_options
 from ..random_utils import resolve_device, seed_everything
 from ..rollout import rollout
 from ..seeding import seed_state
@@ -322,7 +322,8 @@ def train(config: dict) -> Path:
         # deepen_initialization is the one exception: it asks for extra hidden layers
         # on top of a specialist's, inserted as the identity.
         deepen = bool(config.get("deepen_initialization")) and source_kind == "tree_specialist" and not config.get("resume")
-        for key in ("hidden_layers", "model_width", "hidden_channels", "materials", "fire_rate", "gene_modulation"):
+        for key in ("hidden_layers", "model_width", "hidden_channels", "materials", "fire_rate", "gene_modulation",
+                    "steer_style", "state_clamp", "state_limit"):
             if key in source_config and not (deepen and key == "hidden_layers"):
                 config[key] = source_config[key]
         config["environment_conditioning"] = bool(source_metadata.get("context_channels", 0))
@@ -375,17 +376,19 @@ def train(config: dict) -> Path:
     layout = StateLayout(materials=int(config.get("materials", 4)), hidden=int(config.get("hidden_channels", 8)))
     genome_size = TreeGenome.model_size() if tree_conditioned else 0
     context_channels = len(ENVIRONMENT_CHANNELS) if bool(config.get("environment_conditioning", tree_conditioned)) else 0
+    architecture = model_options(config)
     if model_kind == "tree_family":
         model = TreeFamilyNCA3D(
             layout.channels, int(config.get("model_width", 32)), genome_size,
             float(config.get("fire_rate", 0.5)), context_channels, len(TREE_FAMILIES),
             hidden_layers=config.get("hidden_layers"),
+            **{key: value for key, value in architecture.items() if key != "gene_modulation"},
         ).to(device)
     else:
         model = NeuralCA3D(
             layout.channels, int(config.get("model_width", 32)), genome_size,
             float(config.get("fire_rate", 0.5)), context_channels,
-            hidden_layers=config.get("hidden_layers"), gene_modulation=bool(config.get("gene_modulation", False)),
+            hidden_layers=config.get("hidden_layers"), **(architecture if tree_conditioned else {}),
         ).to(device)
     config["hidden_layers"] = list(model.hidden_layers)
     config["model_width"] = model.hidden_layers[0]

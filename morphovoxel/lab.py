@@ -17,7 +17,7 @@ from .checkpointing import load_model_payload
 from .config import load_config
 from .environment import ENVIRONMENT_CHANNELS, EnvironmentSpec, environment_context_batch
 from .genomes import TREE_FAMILIES, TreeGenome, tree_genome_tensor
-from .model_3d import NeuralCA3D, TreeFamilyNCA3D
+from .model_3d import NeuralCA3D, TreeFamilyNCA3D, model_options
 from .random_utils import resolve_device
 from .seeding import seed_state
 from .state import StateLayout
@@ -119,12 +119,13 @@ class LabSession:
                 layout.channels, int(config.get("model_width", 32)), genome_size,
                 float(config.get("fire_rate", 0.5)), context_channels, len(TREE_FAMILIES),
                 hidden_layers=config.get("hidden_layers"),
+                **{key: value for key, value in model_options(config).items() if key != "gene_modulation"},
             ).to(device).eval()
         else:
             model = NeuralCA3D(
                 layout.channels, int(config.get("model_width", 32)), genome_size,
                 float(config.get("fire_rate", 0.5)), context_channels,
-                hidden_layers=config.get("hidden_layers"), gene_modulation=bool(config.get("gene_modulation", False)),
+                hidden_layers=config.get("hidden_layers"), **(model_options(config) if continuous else {}),
             ).to(device).eval()
         # Keep optimizer/pool tensors off the GPU; load_state_dict copies model weights.
         checkpoint_sha256 = _load_model_weights(checkpoint, model, model_kind)

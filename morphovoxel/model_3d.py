@@ -24,8 +24,45 @@ def _living_update(state: torch.Tensor, delta: torch.Tensor, fire: torch.Tensor)
     return updated * alive
 
 
+def _steer(features: torch.Tensor, style: torch.Tensor) -> torch.Tensor:
+    """Rotate every channel's x/y gradient features into the tree's own frame.
+
+    A style's phase turns the whole branch layout about the trunk (the target uses it
+    as the family angle), so a rule that reads gradients in this frame grows every
+    orientation the same way; for quarter turns this is exact on the grid. ``style`` is
+    the genome's (sin, cos) pair; a zero pair leaves the features unrotated.
+    """
+    sine, cosine = style[:, 0], style[:, 1]
+    norm = torch.sqrt(sine.square() + cosine.square())
+    valid = norm > 1e-6
+    sine = torch.where(valid, sine / norm.clamp_min(1e-6), torch.zeros_like(sine))[:, None, None, None, None]
+    cosine = torch.where(valid, cosine / norm.clamp_min(1e-6), torch.ones_like(cosine))[:, None, None, None, None]
+    grouped = features.unflatten(1, (-1, 5))
+    x, y = grouped[:, :, 1], grouped[:, :, 2]
+    return torch.stack((grouped[:, :, 0], cosine * x + sine * y, cosine * y - sine * x, grouped[:, :, 3], grouped[:, :, 4]), 2).flatten(1, 2)
+
+
+def _clamp_state(state: torch.Tensor, limit: float) -> torch.Tensor:
+    """Occupancy in [0, 1] and every other channel within +-limit."""
+    return torch.cat((state[:, :1].clamp(0, 1), state[:, 1:].clamp(-limit, limit)), 1)
+
+
 def _modulate(hidden, gamma, beta):
     return F.relu(hidden * (1 + gamma[..., None, None, None]) + beta[..., None, None, None])
+
+
+def model_options(config: dict) -> dict:
+    """Opt-in architecture settings for genome-conditioned models, from a run config.
+
+    ``state_clamp: true`` clamps at the run's ``state_limit`` (4 by default)."""
+    clamp = config.get("state_clamp", False)
+    if clamp is True:
+        clamp = float(config.get("state_limit", 4.0))
+    return {
+        "gene_modulation": bool(config.get("gene_modulation", False)),
+        "steer_style": bool(config.get("steer_style", False)),
+        "state_clamp": float(clamp) if clamp else None,
+    }
 
 
 class _PointwiseConv3d(nn.Conv3d):
@@ -73,14 +110,21 @@ class NeuralCA3D(nn.Module):
         *,
         hidden_layers: list[int] | tuple[int, ...] | None = None,
         gene_modulation: bool = False,
+        steer_style: bool = False,
+        state_clamp: float | None = None,
     ):
         super().__init__()
         if not 0 < fire_rate <= 1:
             raise ValueError("fire_rate must be in (0, 1]")
         if context_channels < 0:
             raise ValueError("context_channels must be non-negative")
-        if gene_modulation and not genome_size:
-            raise ValueError("gene_modulation needs genome inputs")
+        if (gene_modulation or steer_style) and not genome_size:
+            raise ValueError("gene_modulation and steer_style need genome inputs")
+        if state_clamp is not None and not state_clamp > 0:
+            raise ValueError("state_clamp must be a positive limit")
+        # steer_style reads gradients in the frame its style turns the tree to;
+        # state_clamp bounds every step's state (see _steer and _clamp_state).
+        self.steer_style, self.state_clamp = steer_style, state_clamp
         self.channels, self.genome_size, self.context_channels, self.fire_rate = channels, genome_size, context_channels, fire_rate
         self.hidden_layers = resolve_hidden_layers(hidden, hidden_layers)
         widths = (channels * 5 + genome_size + context_channels, *self.hidden_layers)
@@ -130,6 +174,8 @@ class NeuralCA3D(nn.Module):
         if self.genome_size:
             if genome is None or genome.shape != (state.shape[0], self.genome_size):
                 raise ValueError("genome must have shape [B, genome_size]")
+            if self.steer_style:
+                features = (compiled(_steer) if mps_training(state) else _steer)(features, genome[:, -2:].to(features))
             if prepared_conditioning is None:
                 features = torch.cat((features, genome[:, :, None, None, None].expand(-1, -1, *state.shape[2:])), 1)
         if self.context_channels:
@@ -161,7 +207,8 @@ class NeuralCA3D(nn.Module):
         fire = torch.rand_like(state[:, :1]) <= self.fire_rate if fire_mask is None else fire_mask
         if fire.shape != state[:, :1].shape:
             raise ValueError("fire_mask must have shape [B,1,D,H,W]")
-        return (compiled(_living_update) if mps else _living_update)(state, delta, fire)
+        updated = (compiled(_living_update) if mps else _living_update)(state, delta, fire)
+        return updated if self.state_clamp is None else _clamp_state(updated, self.state_clamp)
 
 
 class TreeFamilyNCA3D(nn.Module):
@@ -177,12 +224,17 @@ class TreeFamilyNCA3D(nn.Module):
         family_count: int = 4,
         *,
         hidden_layers: list[int] | tuple[int, ...] | None = None,
+        steer_style: bool = False,
+        state_clamp: float | None = None,
     ):
         super().__init__()
         if not 0 < fire_rate <= 1:
             raise ValueError("fire_rate must be in (0, 1]")
         if family_count < 2 or genome_size <= family_count or context_channels < 0:
             raise ValueError("tree family dimensions are invalid")
+        if state_clamp is not None and not state_clamp > 0:
+            raise ValueError("state_clamp must be a positive limit")
+        self.steer_style, self.state_clamp = steer_style, state_clamp
         self.channels = channels
         self.genome_size = genome_size
         self.context_channels = context_channels
@@ -244,6 +296,8 @@ class TreeFamilyNCA3D(nn.Module):
         if genome is None or genome.shape != (state.shape[0], self.genome_size):
             raise ValueError("genome must have shape [B, genome_size]")
         features = perceive_3d(state)
+        if self.steer_style:
+            features = (compiled(_steer) if mps_training(state) else _steer)(features, genome[:, -2:].to(features))
         if self.context_channels:
             expected = (state.shape[0], self.context_channels, *state.shape[2:])
             if context is None or context.shape != expected:
@@ -266,4 +320,5 @@ class TreeFamilyNCA3D(nn.Module):
         fire = torch.rand_like(state[:, :1]) <= self.fire_rate if fire_mask is None else fire_mask
         if fire.shape != state[:, :1].shape:
             raise ValueError("fire_mask must have shape [B,1,D,H,W]")
-        return (compiled(_living_update) if mps else _living_update)(state, delta, fire)
+        updated = (compiled(_living_update) if mps else _living_update)(state, delta, fire)
+        return updated if self.state_clamp is None else _clamp_state(updated, self.state_clamp)
