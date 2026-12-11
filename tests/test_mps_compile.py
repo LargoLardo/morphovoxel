@@ -105,6 +105,11 @@ def test_compiled_living_update_matches_eager_bit_for_bit():
 def test_compiled_training_rollout_matches_eager_values_and_gradients(options, monkeypatch):
     """Compiled Metal training (stencil and steering in one kernel, the gene scale
     prepared once per rollout) against the same rollout with compilation off."""
+    with torch.random.fork_rng(device_type="mps"):  # leave other tests' random inputs alone
+        _compare_compiled_rollout(options, monkeypatch)
+
+
+def _compare_compiled_rollout(options, monkeypatch):
     import morphovoxel.perception_3d as perception
     from morphovoxel.model_3d import NeuralCA3D
     from morphovoxel.rollout import rollout
@@ -137,12 +142,12 @@ def test_compiled_training_rollout_matches_eager_values_and_gradients(options, m
 def test_prepared_gene_scale_matches_the_per_step_scale():
     from morphovoxel.model_3d import NeuralCA3D
     from functools import partial
-    torch.manual_seed(8)
+    generator = torch.Generator().manual_seed(8)
     model = NeuralCA3D(13, 16, 15, 0.5, 0, gene_modulation=True)
     for parameter in model.parameters():
-        parameter.data.normal_(0, .1)
-    state, genome = torch.rand(2, 13, 6, 6, 6), torch.randn(2, 15)
-    fire = torch.rand(2, 1, 6, 6, 6) < .5
+        parameter.data.normal_(0, .1, generator=generator)
+    state, genome = torch.rand(2, 13, 6, 6, 6, generator=generator), torch.randn(2, 15, generator=generator)
+    fire = torch.rand(2, 1, 6, 6, 6, generator=generator) < .5
     prepared = model.prepare_conditioning(genome, state.new_empty((2, 0, 1, 1, 1)))
     assert len(prepared) == 3
     torch.testing.assert_close(partial(model, prepared_conditioning=prepared)(state, genome, fire_mask=fire),
