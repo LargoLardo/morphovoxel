@@ -359,8 +359,40 @@ def load_model_payload(
     return metadata, legacy
 
 
-def initialize_tree_family(path: str | Path, model: TreeFamilyNCA3D | NeuralCA3D) -> None:
-    """Transfer compatible tree weights into a fresh genome curriculum."""
+def deepen_specialist(source: NeuralCA3D, hidden_layers) -> NeuralCA3D:
+    """A copy of a specialist with extra hidden layers that pass values through unchanged.
+
+    Each added layer is the identity on the last hidden width. Its input comes out of
+    a ReLU, so it is never negative, and ReLU(identity(h)) = h: the rule is unchanged
+    and training can then use the new layer.
+    """
+    hidden_layers, kept = tuple(hidden_layers), tuple(source.hidden_layers)
+    width = kept[-1]
+    if len(hidden_layers) <= len(kept) or hidden_layers[:len(kept)] != kept or set(hidden_layers[len(kept):]) != {width}:
+        raise CheckpointCompatibilityError(
+            f"can only deepen hidden layers {list(kept)} by repeating the last width, not to {list(hidden_layers)}"
+        )
+    parameter = next(source.parameters())
+    deeper = NeuralCA3D(
+        source.channels, hidden_layers[0], source.genome_size, source.fire_rate, source.context_channels,
+        hidden_layers=hidden_layers,
+    ).to(device=parameter.device, dtype=parameter.dtype)
+    with torch.no_grad():
+        for index in range(len(kept)):
+            deeper.update[2 * index].load_state_dict(source.update[2 * index].state_dict())
+        for index in range(len(kept), len(hidden_layers)):
+            deeper.update[2 * index].weight.copy_(torch.eye(width).view(width, width, 1, 1, 1))
+            deeper.update[2 * index].bias.zero_()
+        deeper.update[-1].load_state_dict(source.update[-1].state_dict())
+    return deeper
+
+
+def initialize_tree_family(path: str | Path, model: TreeFamilyNCA3D | NeuralCA3D, *, deepen: bool = False) -> None:
+    """Transfer compatible tree weights into a fresh genome curriculum.
+
+    With ``deepen``, a specialist with fewer hidden layers is first deepened
+    by :func:`deepen_specialist`, so the new model still starts as exactly its rule.
+    """
     payload = torch.load(path, map_location="cpu", weights_only=False)
     if not isinstance(payload, dict):
         raise CheckpointCompatibilityError("initialization checkpoint payload must be a mapping")
@@ -372,13 +404,20 @@ def initialize_tree_family(path: str | Path, model: TreeFamilyNCA3D | NeuralCA3D
     if kind == destination_kind:
         load_model_payload(payload, model, checkpoint_path=path, expected_model_kind=kind)
     elif kind == "tree_specialist":
+        source_layers = (payload.get("config") or {}).get("hidden_layers") or model.hidden_layers
+        if not deepen:
+            source_layers = model.hidden_layers
         source = NeuralCA3D(
-            model.channels, model.hidden_layers[0], 0, model.fire_rate,
+            model.channels, source_layers[0], 0, model.fire_rate,
             int(metadata.get("context_channels", 0)),
-            hidden_layers=model.hidden_layers,
+            hidden_layers=source_layers,
         ).to(next(model.parameters()).device)
         load_model_payload(payload, source, checkpoint_path=path, expected_model_kind=kind)
-        convert_specialist_to_family(source, model)
+        if tuple(source.hidden_layers) == tuple(model.hidden_layers):
+            convert_specialist_to_family(source, model)
+        else:
+            convert_specialist_to_family(deepen_specialist(source, model.hidden_layers), model)
+            _verify_specialist_conversion(source, model)
     else:
         raise CheckpointCompatibilityError(f"initialize_from_checkpoint requires a tree_specialist or {destination_kind} checkpoint")
 
@@ -481,7 +520,9 @@ def convert_specialist_to_family(
         return destination
 
     source_state, destination_state = source.state_dict(), destination.state_dict()
-    if set(source_state) != set(destination_state):
+    # Gene modulation has no specialist counterpart; at zero it leaves the rule unchanged.
+    modulation = {name for name in destination_state if name.startswith("gene_scale.")}
+    if set(source_state) != set(destination_state) - modulation:
         raise CheckpointCompatibilityError("specialist and family update networks have different parameter keys")
     first_layer = "update.0.weight"
     incompatible = [
@@ -507,6 +548,7 @@ def convert_specialist_to_family(
             :, source_start : source_start + source.context_channels
         ].to(expanded)
     converted[first_layer] = expanded
+    converted.update({name: torch.zeros_like(destination_state[name]) for name in modulation})
 
     original = {name: tensor.detach().clone() for name, tensor in destination_state.items()}
     destination.load_state_dict(converted)

@@ -1,6 +1,7 @@
 """Shared trainer for tree specialists, single-tree gene models, and tree families."""
 from __future__ import annotations
 
+import functools
 import json
 import logging
 import random
@@ -260,6 +261,15 @@ def _paired_pool_actions(
     return reseed, damage
 
 
+def _stream_seed(seed: int, purpose: int, step: int, *extra: int) -> int:
+    """A seed for one purpose at one step, independent across training seeds.
+
+    ``seed + offset + step`` would hand seed s+1 at step m the stream seed s used
+    at step m+1, so repeated seeds would share samples and look more alike.
+    """
+    return int(np.random.SeedSequence((seed % 2**63, purpose, step, *extra)).generate_state(1)[0] & 0x7FFFFFFF)
+
+
 def _keep_viable_damage(original: torch.Tensor, damaged: torch.Tensor, *, paired: bool = False) -> torch.Tensor:
     """Reject lethal damage, keeping counterfactual pairs on the same damage mask."""
     if original.shape != damaged.shape:
@@ -309,8 +319,11 @@ def train(config: dict) -> Path:
             config.setdefault("tree_genome", source_genome.to_dict())
         # Continuing trained weights requires the checkpoint's architecture.
         # Preset defaults must not silently add context or resize its channels.
-        for key in ("hidden_layers", "model_width", "hidden_channels", "materials", "fire_rate"):
-            if key in source_config:
+        # deepen_initialization is the one exception: it asks for extra hidden layers
+        # on top of a specialist's, inserted as the identity.
+        deepen = bool(config.get("deepen_initialization")) and source_kind == "tree_specialist" and not config.get("resume")
+        for key in ("hidden_layers", "model_width", "hidden_channels", "materials", "fire_rate", "gene_modulation"):
+            if key in source_config and not (deepen and key == "hidden_layers"):
                 config[key] = source_config[key]
         config["environment_conditioning"] = bool(source_metadata.get("context_channels", 0))
     tree_gene = model_kind == "tree_gene"
@@ -372,7 +385,7 @@ def train(config: dict) -> Path:
         model = NeuralCA3D(
             layout.channels, int(config.get("model_width", 32)), genome_size,
             float(config.get("fire_rate", 0.5)), context_channels,
-            hidden_layers=config.get("hidden_layers"),
+            hidden_layers=config.get("hidden_layers"), gene_modulation=bool(config.get("gene_modulation", False)),
         ).to(device)
     config["hidden_layers"] = list(model.hidden_layers)
     config["model_width"] = model.hidden_layers[0]
@@ -383,7 +396,7 @@ def train(config: dict) -> Path:
     if weight_source:
         if not tree_conditioned:
             raise ValueError("initialize_from_checkpoint is only valid for tree-family training")
-        initialize_tree_family(weight_source, model)
+        initialize_tree_family(weight_source, model, deepen=bool(config.get("deepen_initialization", False)))
         LOGGER.info("Initialized family weights from %s; starting a fresh curriculum and optimizer", weight_source)
     if initialize_from:
         if not tree_conditioned:
@@ -451,6 +464,13 @@ def train(config: dict) -> Path:
     # "changed_voxels" is an ablation: same voxel weighting, no comparison between pair members.
     pair_loss = {"difference": counterfactual_loss, "changed_voxels": changed_voxel_loss}.get(
         config.get("counterfactual_loss_mode", "difference"))
+    # "informative" averages the pair loss over pairs whose targets differ; "all" (the
+    # published recipe) also counts neutral pairs, which add zeros and dilute it.
+    pair_mean = config.get("counterfactual_pair_mean", "all")
+    if pair_mean not in {"all", "informative"}:
+        raise ValueError("counterfactual_pair_mean must be all or informative")
+    if pair_loss is not None and pair_mean == "informative":
+        pair_loss = functools.partial(pair_loss, informative_only=True)
     if pair_loss is None:
         raise ValueError("counterfactual_loss_mode must be difference or changed_voxels")
     transition_state = None
@@ -647,13 +667,13 @@ def train(config: dict) -> Path:
                 replay_pools[label] = _restore_pool(saved_pool)
             if label not in replay_pools or len(replay_pools[label].states) < replay_size:
                 data = sample_counterfactual_family_data(
-                    replay_size // 2, size, seed + 30_000 + index,
+                    replay_size // 2, size, _stream_seed(seed, 7, index),
                     active_gene_names=active_gene_names, families=trained_families,
                     **rehearsal_sampling_options(label),
                     minimum_branch_voxels=minimum_branch_voxels,
                     minimum_leaf_voxels=minimum_leaf_voxels,
                 )
-                initialized_replay = family_pool(data, size, layout, config, seed + 30_000 + index)
+                initialized_replay = family_pool(data, size, layout, config, _stream_seed(seed, 8, index))
                 if label in replay_pools:
                     replay_pools[label].append_from(initialized_replay, len(replay_pools[label].states))
                 else:
@@ -837,7 +857,7 @@ def train(config: dict) -> Path:
             else:
                 pair_cursor += batch // 2
         else:
-            pool_batch = active_pool.sample(batch, torch.Generator().manual_seed(seed + micro_step), device) if active_pool else None
+            pool_batch = active_pool.sample(batch, torch.Generator().manual_seed(_stream_seed(seed, 1, micro_step)), device) if active_pool else None
         if pool_batch:
             state = pool_batch.states
             if tree_conditioned:
@@ -884,7 +904,7 @@ def train(config: dict) -> Path:
                 fresh_states = seed_state(
                     fresh_count, size, layout, dimensions=3,
                     seed_size=int(config.get("seed_size", 1)), noise=float(config.get("seed_noise", 0)),
-                    random_seed=seed + micro_step, device=device,
+                    random_seed=_stream_seed(seed, 2, micro_step), device=device,
                 )
                 if tree_conditioned:
                     fresh_states = fresh_states.repeat_interleave(2, 0)
@@ -895,7 +915,7 @@ def train(config: dict) -> Path:
                         raise ValueError("tree-family counterfactual metadata is missing")
                     replacement_conditions = pool_batch.condition_ids[reseed][::2].tolist()
                     replacement = sample_counterfactual_family_data(
-                        len(replacement_conditions), size, seed + 10_000 + micro_step,
+                        len(replacement_conditions), size, _stream_seed(seed, 3, micro_step),
                         active_gene_names=active_gene_names, families=trained_families,
                         **sampling_options,
                         condition_ids=replacement_conditions,
@@ -932,11 +952,13 @@ def train(config: dict) -> Path:
                         original,
                         random.choice(config.get("damage_severities", [0.1, 0.25, 0.5])),
                         random.choice(config.get("damage_types", ["sphere", "cuboid", "top"])),
-                        seed + micro_step + indices[0],
+                        _stream_seed(seed, 4, micro_step, indices[0]),
+                        # "organism" sizes damage to the tree; "world" (the default) to the grid.
+                        scale=config.get("damage_scale", "world"),
                     )
                     state[indices] = _keep_viable_damage(original, damaged, paired=tree_conditioned)
         else:
-            state = seed_state(batch, size, layout, dimensions=3, seed_size=int(config.get("seed_size", 1)), noise=float(config.get("seed_noise", 0)), random_seed=seed + micro_step, device=device)
+            state = seed_state(batch, size, layout, dimensions=3, seed_size=int(config.get("seed_size", 1)), noise=float(config.get("seed_noise", 0)), random_seed=_stream_seed(seed, 2, micro_step), device=device)
             if tree_conditioned:
                 raise RuntimeError("tree-family training requires its paired state pool")
             genomes = None
@@ -978,7 +1000,7 @@ def train(config: dict) -> Path:
                 )
             elif current_stage == "transition":
                 destination = sample_transition_destinations(
-                    genomes, pool_batch.style_seeds[::2], size, seed + 20_000 + micro_step,
+                    genomes, pool_batch.style_seeds[::2], size, _stream_seed(seed, 5, micro_step),
                     minimum_branch_voxels=minimum_branch_voxels,
                     minimum_leaf_voxels=minimum_leaf_voxels,
                 )
@@ -1027,7 +1049,7 @@ def train(config: dict) -> Path:
             count = 2 if paired_rollout else 1
             fresh = seed_state(
                 1, size, layout, dimensions=3, seed_size=int(config.get("seed_size", 1)),
-                noise=float(config.get("seed_noise", 0)), random_seed=seed + micro_step, device=device,
+                noise=float(config.get("seed_noise", 0)), random_seed=_stream_seed(seed, 6, micro_step), device=device,
             ).repeat_interleave(count, 0)
             components["seed_stability"] = seed_stability_loss(
                 model, fresh, seed_stability_steps, layout,

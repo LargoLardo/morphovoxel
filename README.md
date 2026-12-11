@@ -190,10 +190,13 @@ The input checkpoint sets the scope: a specialist trains only its tree type, and
 | `loss_weights: {occupancy_range_peak: 0.1}` | extra penalty on the worst occupancy-range violation |
 | `seed_stability_weight`, `seed_stability_steps` | penalize state blow-up in the first growth steps |
 | `counterfactual_weight: 0`, `counterfactual_loss_mode: changed_voxels`, `base_rehearsal: false` | ablation switches |
+| `damage_scale: organism` | damage severity is a share of the tree, not the grid; the regeneration and environment presets set it |
+| `gene_modulation: true` | genes also scale each first-layer unit instead of only shifting it; starts as exactly the input specialist (gene models only; the web app cannot run these yet) |
+| `hidden_layers: [64, 64]`, `deepen_initialization: true` | start a deeper gene model from a one-layer specialist; the added layer begins as the identity |
 
 ## Evaluation
 
-**Training validation.** Validation grows fixed genome panels for 256 or more steps: boundary, random, interpolated and mutated genomes, plus each shape gene at ±0.75. It then damages the trees and lets them regrow. It checks:
+**Training validation.** Validation grows fixed genome panels for 256 or more steps: boundary, random, interpolated and mutated genomes, plus each shape gene at ±0.75. It then removes a quarter of each tree and lets it regrow. It checks:
 - finite, bounded state; connectedness; drift;
 - target IoU and material accuracy; damage recovery;
 - `gene_response_accuracy`: accuracy on exactly the voxels that should change between paired genomes.
@@ -208,13 +211,15 @@ Add `--confirmation` to score the held-out confirmation seeds instead. Use them 
 
 - `scripts/run_ablations.py` trains and scores the ablation study one run at a time, resuming where it stopped. It writes `runs/ABLATIONS/summary.md` with paired bootstrap confidence intervals and a count of dead seeds. For arms with dead seeds, it also compares only the cases where both trees survived. [reports/ablations.md](reports/ablations.md) is a snapshot of that summary.
 - `scripts/render_growth.py runs/<run> out.png` renders a growth strip like the one at the top of this page.
-- `scripts/run_v2.py` trains [`configs/tree_family_v2.yaml`](configs/tree_family_v2.yaml) once per tree family, then benchmarks each run. That config is the `pair_on` recipe plus four opt-in fixes aimed at the failing gates: a state penalty on every rollout step (`state_trajectory_weight`), base rehearsal across all fixed styles (`base_rehearsal_style_seeds`), an overgrowth loss relative to the target's size (`loss_weights.relative_volume`), and a longer stretch on the final curriculum mix (`curriculum_hold_iterations`). It has not been run yet. It cannot pass the occupancy gate, which needs a hard clamp in the model.
+- `scripts/run_architecture.py` compares gene conditioning at the same budget on the weeping tree: the published model, `gene_modulation`, and a deepened `[64, 64]` network, all from `runs/ABL_specialist` with the `pair_on` recipe. It writes `runs/ARCHITECTURE/summary.md` with paired intervals against the published model.
+- `scripts/run_v2.py` trains [`configs/tree_family_v2.yaml`](configs/tree_family_v2.yaml) once per tree family, then benchmarks each run. That config is the `pair_on` recipe plus six opt-in fixes aimed at the failing gates: a state penalty on every rollout step (`state_trajectory_weight`), base rehearsal across all fixed styles (`base_rehearsal_style_seeds`), an overgrowth loss relative to the target's size (`loss_weights.relative_volume`), a longer stretch on the final curriculum mix (`curriculum_hold_iterations`), pooled states that live long enough to reach the benchmark's 1,024 steps (`fresh_fraction: 0.0625`; at 0.25 every state was reseeded by about step 300), and a pair loss averaged only over pairs whose targets differ (`counterfactual_pair_mean: informative`). It has not been run yet. It cannot pass the occupancy gate, which needs a hard clamp in the model.
 
 ## GPU guidance
 
 - **Preset sizing:** the full presets use FP32 at 16³. Family training uses batch 8. Regeneration and environment use batch 4 and cap the differentiable horizon at 96 steps, sized for a 6 GB RTX 4050 laptop GPU. Validation runs without gradients.
 - **Larger grids and memory errors:** at 24³, start at batch 1–2. On out-of-memory errors, reduce batch size first, then rollout and persistence lengths, then hidden channels or width.
 - **Run time:** the full chain takes several hours; plan for an overnight run.
+- **Apple GPUs:** training compiles the perception stencil, the step's elementwise tail and the losses with `torch.compile`, which makes a family run about 2.3× faster on Metal (about 90 instead of 210 ms per update at batch 8). The first run in a process spends a few seconds compiling. Validation, the benchmark and the viewer run without gradients and keep the eager kernels, so their results are unchanged. Set `MORPHOVOXEL_MPS_COMPILE=0` to turn compilation off.
 - **CUDA:** install a CUDA PyTorch wheel from the [official selector](https://pytorch.org/get-started/locally/). Check it with `python -c "import torch; print(torch.cuda.is_available())"`.
 
 ## Outputs
@@ -238,7 +243,7 @@ Cleanup never touches `.venv`, `runs`, `variant_archive` or `graphify-out`.
 
 ## Compatibility
 
-Tree targets are version 5 and genomes are schema version 2. Checkpoints trained on target versions 3–4 still load; resuming them rebuilds their pools and remeasures validation. Older targets and genomes, and mismatched architectures, are rejected.
+Tree targets are version 6 and genomes are schema version 2. Version 6 reshaped the conifer into a closed cone of whorls; the other families' targets are unchanged, but conifer scores in the Results above were measured against the version 5 conifer. Checkpoints trained on target versions 3–5 still load; resuming them rebuilds their pools and remeasures validation. Validation is version 3: its score is graded instead of being pinned to 0 by any state above the limit, and its regrowth check removes a share of the tree rather than of the grid. Older targets and genomes, and mismatched architectures, are rejected.
 
 ## Further reading
 

@@ -1,13 +1,19 @@
 # Gene variation from a single-tree specialist: the ablations' pair_on arm
-# (configs/tree_family.yaml, family_curriculum: variation) plus four changes
-# from the gate diagnosis. Each is off by default everywhere else. The benchmark,
-# its protocol and every gate are unchanged.
+# (configs/tree_family.yaml, family_curriculum: variation) plus six changes
+# from the gate diagnosis and training review. Each is off by default everywhere
+# else. The benchmark, its protocol and every gate are unchanged.
 #   state_trajectory_weight     every growth step stays bounded, not only the last;
 #                               the early post-seed spike decided state_bounds
 #   base_rehearsal_style_seeds  base batches also rehearse the other fixed styles;
 #                               a specialist's base rehearsal is otherwise style 42 only
 #   relative_volume             overgrowth costs as much as the missing voxels would
 #   curriculum_hold_iterations  reach the final gene/style mix earlier and train on it
+#   fresh_fraction 0.0625       at 0.25 every pooled state was reseeded after ~4 visits
+#                               (~300 steps), so nothing older was trained, though the
+#                               benchmark scores 1,024 steps; now about half pass 500
+#   counterfactual_pair_mean    average the pair loss over pairs whose targets differ;
+#                               neutral pairs (25%) added zeros, so its weight swung
+#                               between 0.25 and 1.0 from batch to batch
 # scripts/run_v2.py trains this once per tree family from that family's specialist.
 run_name: tree_family_v2
 model_kind: tree_family
@@ -42,7 +48,7 @@ fire_rate: 0.5
 iterations: 8000
 rollout_steps: [24, 48]
 pool_size: 0
-fresh_fraction: 0.25
+fresh_fraction: 0.0625
 learning_rate: 0.0003
 gradient_clip: 1.0
 state_limit: 4.0
@@ -50,6 +56,7 @@ loss_weights: {occupancy: 1.0, material: 0.2, leakage: 0.5, occupancy_range: 2.0
 minimum_branch_voxels: 8
 minimum_leaf_voxels: 8
 counterfactual_weight: 1.0
+counterfactual_pair_mean: informative
 gradient_accumulation: false
 gradient_accumulation_steps: 1
 train_light_tropism: false

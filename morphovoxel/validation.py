@@ -19,7 +19,7 @@ from .state import StateLayout
 from .targets import make_tree_target
 
 
-VALIDATION_SCHEMA_VERSION = 2
+VALIDATION_SCHEMA_VERSION = 3
 DEFAULT_BOUNDARY_GENES = ("height", "canopy_spread")
 
 
@@ -436,6 +436,8 @@ def _state_safety(states: Sequence[torch.Tensor], layout: StateLayout, criteria:
     return {
         "finite_state": float(finite),
         "bounded_state": float(finite and maximum <= criteria.state_limit),
+        # Graded version of bounded_state for ranking: 1 within the limit, limit/peak beyond it.
+        "state_headroom": float(finite) * min(1.0, criteria.state_limit / max(maximum, 1e-12)),
         "max_channel_magnitude": maximum,
         "occupancy_range_violation_fraction": violations / count,
         "max_occupancy_range_excess": excess,
@@ -586,7 +588,9 @@ def validate_candidate(
             final, _ = rollout(model, mature, late_steps, genome, context=context) if bool(torch.isfinite(mature).all()) else (mature, [])
             if bool(torch.isfinite(final).all()):
                 damage_kinds = ("sphere", "cuboid", "top", "dropout")
-                damaged, removed = damage_3d(final, 0.25, damage_kinds[case.fire_seed % len(damage_kinds)], case.fire_seed)
+                # A quarter of the tree itself: at grid scale, "top" missed the tree and spheres erased most of it.
+                damaged, removed = damage_3d(final, 0.25, damage_kinds[case.fire_seed % len(damage_kinds)], case.fire_seed,
+                                             scale="organism")
                 recovered, _ = rollout(model, damaged, recovery_steps, genome, context=context)
             else:
                 damaged = recovered = final
@@ -699,8 +703,11 @@ def validate_candidate(
     )
     failures.extend(reason for failed, reason in checks if failed)
     validated = steps >= criteria.min_steps and recovery_steps >= criteria.min_recovery_steps
+    # The pass/fail check above still requires bounded_state. The score ranks
+    # checkpoints, and a 0/1 term there would pin every score to 0 while any state
+    # exceeds the limit (all runs so far), hiding every other part.
     score_parts = (
-        safety["finite_state"], safety["bounded_state"], 1 - safety["occupancy_range_violation_fraction"],
+        safety["finite_state"], safety["state_headroom"], 1 - safety["occupancy_range_violation_fraction"],
         descriptors["largest_component_fraction"], target_iou, material_score, descriptor_agreement,
         max(0.0, 1 - late_drift), regeneration_score,
     )

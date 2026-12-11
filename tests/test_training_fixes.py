@@ -21,7 +21,8 @@ DEVICES = ["cpu",pytest.param("mps", marks=pytest.mark.skipif(
     not torch.backends.mps.is_available(), reason="Apple GPU unavailable",
 ))]
 
-NEW_KEYS_OFF = {"state_trajectory_weight": 0.0, "curriculum_hold_iterations": 0}
+NEW_KEYS_OFF = {"state_trajectory_weight": 0.0, "curriculum_hold_iterations": 0, "counterfactual_pair_mean": "all",
+                "damage_scale": "world"}
 
 
 class _Transient(torch.nn.Module):
@@ -218,14 +219,14 @@ def test_trajectory_weight_rejects_negative_values(small_variation):
         train({**small_variation, "run_name": "bad", "state_trajectory_weight": -1})
 
 
-def test_v2_config_is_the_ablation_pair_on_arm_plus_the_four_changes():
+def test_v2_config_is_the_ablation_pair_on_arm_plus_the_six_changes():
     base = load_config(ROOT / "configs/tree_family.yaml")
     base.update(family_curriculum="variation", initialize_from_checkpoint="runs/ABL_specialist/checkpoints/best.pt",
                 live_preview=False)  # As scripts/run_ablations.py builds every pair_on arm.
     v2 = load_config(ROOT / "configs/tree_family_v2.yaml")
     assert {key for key in {*base, *v2} if base.get(key) != v2.get(key)} == {
         "run_name", "seed", "loss_weights", "state_trajectory_weight", "base_rehearsal_style_seeds",
-        "curriculum_hold_iterations",
+        "curriculum_hold_iterations", "fresh_fraction", "counterfactual_pair_mean",
     }
     assert v2["loss_weights"] == {**base["loss_weights"], "relative_volume": 1.0}
     held = v2["iterations"] - v2["curriculum_hold_iterations"]
@@ -240,3 +241,171 @@ def test_v2_launcher_starts_each_family_from_its_ablation_specialist():
     assert set(run_v2.FAMILIES) == {"weeping", "conifer", "broad_canopy", "branching"}
     assert run_v2.specialist("weeping") == "runs/ABL_specialist/checkpoints/best.pt"
     assert run_v2.specialist("broad_canopy") == "runs/ABL_specialist_broad_canopy/checkpoints/best.pt"
+
+
+def _pairs(first_target, second_target, prediction):
+    """Two adjacent pair members per target pair, all with the same predicted occupancy."""
+    layout = StateLayout(materials=4, hidden=2)
+    targets = torch.stack([first_target, second_target]).float()
+    state = torch.zeros(len(targets), layout.channels, *targets.shape[1:])
+    state[:, layout.occupancy] = prediction
+    return state, targets, layout
+
+
+@pytest.mark.parametrize("loss_name", ["counterfactual_loss", "changed_voxel_loss"])
+def test_informative_pair_mean_leaves_out_neutral_pairs(loss_name):
+    from morphovoxel.training import losses
+
+    loss = getattr(losses, loss_name)
+    empty, grown = torch.zeros(4, 4, 4), torch.zeros(4, 4, 4)
+    grown[1:3, 1:3, 1:3] = 1
+    informative, _, layout = _pairs(empty, grown, 0.25)
+    neutral, _, _ = _pairs(grown, grown, 0.25)
+    state = torch.cat([informative, neutral])
+    targets = torch.stack([empty, grown, grown, grown]).float()
+    one_pair = loss(informative, targets[:2], layout)
+    assert one_pair > 0
+    # The published mean counts the neutral pair as a zero; the informative mean skips it.
+    assert loss(state, targets, layout) == pytest.approx(one_pair / 2)
+    assert loss(state, targets, layout, informative_only=True) == pytest.approx(one_pair)
+    assert loss(informative, targets[:2], layout, informative_only=True) == pytest.approx(one_pair)
+
+
+def test_counterfactual_pair_mean_rejects_unknown_values(small_variation):
+    with pytest.raises(ValueError, match="counterfactual_pair_mean"):
+        train({**small_variation, "run_name": "bad", "counterfactual_pair_mean": "some"})
+
+
+def _grown_state(family="weeping", channels=7):
+    from morphovoxel.targets import make_tree_target
+
+    occupancy, _ = make_tree_target(TreeGenome(family=family, style_seed=42), 16)
+    state = torch.zeros(2, channels, 16, 16, 16)
+    state[:, 0] = torch.as_tensor(occupancy)
+    state[:, 1:] = state[:, :1]
+    return state
+
+
+@pytest.mark.parametrize("kind", ["sphere", "cuboid"])
+@pytest.mark.parametrize("severity", [0.1, 0.25, 0.5])
+def test_organism_damage_removes_that_share_of_the_tree(kind, severity):
+    from morphovoxel.damage import damage_3d
+
+    state = _grown_state()
+    living = state[0, 0] >= .1
+    for seed in range(5):
+        damaged, mask = damage_3d(state, severity, kind, seed, scale="organism")
+        removed = (mask & living).sum() / living.sum()
+        assert abs(removed - severity) <= 0.08, (seed, float(removed))
+        # One mask for the whole batch keeps paired states comparable.
+        assert torch.equal(damaged[0], damaged[1])
+        assert (damaged[:, :, mask] == 0).all()
+    # At grid scale the same severity erases most of the tree (this sphere: about 80% at 0.1).
+    world = (damage_3d(state, 0.1, "sphere", scale="world")[1] & living).sum() / living.sum()
+    assert world > 0.5
+
+
+def test_organism_top_damage_cuts_the_tree_not_the_empty_grid_above_it():
+    from morphovoxel.damage import damage_3d
+
+    state = _grown_state()
+    living = state[0, 0] >= .1
+    top = int(torch.nonzero(living)[:, 0].min())
+    assert not (damage_3d(state, 0.25, "top", scale="world")[1] & living).any()  # the bug: misses the tree
+    _, mask = damage_3d(state, 0.25, "top", scale="organism")
+    assert mask[top][living[top]].all() and 0 < (mask & living).sum() < living.sum()
+    for kind in ("plane", "core", "branch", "dropout"):
+        _, mask = damage_3d(state, 0.25, kind, 3, scale="organism")
+        assert 0 < (mask & living).sum() < living.sum(), kind
+    assert not damage_3d(torch.zeros(1, 7, 8, 8, 8), 0.5, "sphere", scale="organism")[1].any()
+    with pytest.raises(ValueError):
+        damage_3d(state, 0.25, "sphere", scale="tree")
+
+
+def test_validation_score_grades_state_beyond_the_limit_while_the_check_still_fails():
+    from morphovoxel.validation import ValidationCriteria, _state_safety
+
+    layout = StateLayout(materials=4, hidden=2)
+    criteria = ValidationCriteria()
+    state = torch.zeros(1, layout.channels, 4, 4, 4)
+    state[0, -1, 0, 0, 0] = 2 * criteria.state_limit
+    safety = _state_safety([state], layout, criteria)
+    assert safety["bounded_state"] == 0 and safety["state_headroom"] == pytest.approx(0.5)
+    assert _state_safety([state * 0], layout, criteria)["state_headroom"] == 1
+    state[0, -1, 1, 1, 1] = float("nan")
+    assert _state_safety([state], layout, criteria)["state_headroom"] == 0
+
+
+def test_training_seeds_do_not_share_per_step_random_streams():
+    from morphovoxel.training.trainer import _stream_seed
+
+    for purpose in (1, 3, 4):
+        first = {_stream_seed(0, purpose, step + 1) for step in range(2000)}
+        second = {_stream_seed(1, purpose, step) for step in range(2000)}
+        assert len(first & second) <= 1  # was all of them with seed + offset + step
+    assert _stream_seed(0, 3, 5) == _stream_seed(0, 3, 5) != _stream_seed(0, 4, 5)
+
+
+def _random_specialist(hidden_layers=(8,)):
+    torch.manual_seed(4)
+    source = NeuralCA3D(StateLayout(4, 2).channels, hidden_layers[0], 0, 0.5, 0, hidden_layers=list(hidden_layers))
+    with torch.no_grad():
+        for parameter in source.parameters():
+            parameter.normal_(0, 0.3)
+    return source
+
+
+@pytest.mark.parametrize("options", [{"gene_modulation": True}, {"hidden_layers": [8, 8]}, {"hidden_layers": [8, 8, 8]}])
+def test_architecture_options_start_as_exactly_the_specialist(options):
+    from morphovoxel.checkpointing import convert_specialist_to_family, deepen_specialist
+
+    source = _random_specialist()
+    genome_size = TreeGenome.model_size()
+    model = NeuralCA3D(source.channels, 8, genome_size, 0.5, 0, **{"hidden_layers": [8], **options})
+    convert_specialist_to_family(deepen_specialist(source, model.hidden_layers) if len(model.hidden_layers) > 1 else source, model)
+    state = seed_state(2, 8, StateLayout(4, 2), dimensions=3)
+    state[:, 1:] = torch.rand_like(state[:, 1:]) * state[:, :1]
+    genome = tree_genome_tensor([TreeGenome(family="weeping", style_seed=42)] * 2)
+    torch.manual_seed(0)
+    expected, _ = rollout(source, state, 6)
+    torch.manual_seed(0)
+    actual, _ = rollout(model, state, 6, genome)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=1e-6)
+    if model.gene_modulation:  # once trained, genes scale the first layer
+        with torch.no_grad():
+            model.gene_scale.weight.fill_(0.5)
+        torch.manual_seed(0)
+        assert not torch.allclose(rollout(model, state, 6, genome)[0], expected)
+
+
+def test_deepening_only_repeats_the_last_hidden_width():
+    from morphovoxel.checkpointing import CheckpointCompatibilityError, deepen_specialist
+
+    for layers in ([8], [16, 8], [8, 16]):
+        with pytest.raises(CheckpointCompatibilityError, match="deepen"):
+            deepen_specialist(_random_specialist(), layers)
+    with pytest.raises(ValueError, match="gene_modulation"):
+        NeuralCA3D(13, 8, 0, 0.5, 0, gene_modulation=True)
+
+
+@pytest.mark.parametrize("options", [{"gene_modulation": True}, {"hidden_layers": [8, 8], "deepen_initialization": True}])
+def test_architecture_options_train_and_reopen_for_the_benchmark(small_variation, options):
+    from morphovoxel.lab import LabSession
+
+    run = train({**small_variation, "run_name": "arch", **options})
+    session = LabSession.from_run(run, requested_device="cpu", requested_checkpoint="latest.pt")
+    assert session.model.gene_modulation == bool(options.get("gene_modulation"))
+    assert list(session.model.hidden_layers) == options.get("hidden_layers", [8])
+    if session.model.gene_modulation:
+        spec = importlib.util.spec_from_file_location("export_web", ROOT / "scripts/export_web.py")
+        export_web = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(export_web)
+        with pytest.raises(ValueError, match="gene-modulated"):
+            export_web.export_model(run, "weeping")
+
+
+def test_without_deepening_a_run_keeps_its_specialists_layers(small_variation):
+    from morphovoxel.lab import LabSession
+
+    run = train({**small_variation, "run_name": "arch", "hidden_layers": [8, 8]})
+    assert list(LabSession.from_run(run, requested_device="cpu").model.hidden_layers) == [8]

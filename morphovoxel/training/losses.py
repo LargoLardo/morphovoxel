@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import torch
 from torch.nn import functional as F
 
+from ..perception_3d import compiled, mps_training
 from ..state import StateLayout
 from ..rollout import rollout
 
@@ -27,6 +28,21 @@ def seed_stability_loss(model, state: torch.Tensor, steps: int, layout: StateLay
     return torch.stack(penalties).mean()
 
 
+def _trajectory_term(state: torch.Tensor, state_limit: float) -> torch.Tensor:
+    excess = F.relu(state.abs() - state_limit).square().flatten(1)
+    return excess.mean() + excess.amax(1).mean()
+
+
+# Metal runs every eager op as its own kernel, so these many small reductions cost
+# more than the network. Fusion is capped: larger generated kernels exceed Metal's
+# 31-buffer argument limit and fail to compile. Training only (see perception_3d).
+_MPS_OPTIONS = {"max_fusion_size": 4}
+
+
+def _mps_compiled(function):
+    return compiled(function, options=_MPS_OPTIONS)
+
+
 class StateTrajectoryPenalty:
     """Bounded-state penalty for every step of a rollout, not only its last state.
 
@@ -44,8 +60,8 @@ class StateTrajectoryPenalty:
         self.steps = 0
 
     def __call__(self, step: int, state: torch.Tensor) -> None:
-        excess = F.relu(state.abs() - self.state_limit).square().flatten(1)
-        value = excess.mean() + excess.amax(1).mean()
+        term = _mps_compiled(_trajectory_term) if mps_training(state) else _trajectory_term
+        value = term(state, self.state_limit)
         self.total = value if self.total is None else self.total + value
         self.steps += 1
 
@@ -181,6 +197,21 @@ def morphology_loss(
     prepared_targets: MorphologyTargets | None = None,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """Compute target, range, leakage, and bounded-state losses."""
+    function = _mps_compiled(_morphology_loss) if mps_training(state) and prepared_targets is not None else _morphology_loss
+    return function(state, occupancy_target, material_target, layout, weights, state_limit, prepared_targets=prepared_targets)
+
+
+def _morphology_loss(
+    state: torch.Tensor,
+    occupancy_target: torch.Tensor,
+    material_target: torch.Tensor,
+    layout: StateLayout,
+    weights: dict[str, float] | None = None,
+    state_limit: float = 4.0,
+    *,
+    prepared_targets: MorphologyTargets | None = None,
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    """Compute target, range, leakage, and bounded-state losses."""
     if state_limit <= 0:
         raise ValueError("state_limit must be positive")
     weights = weights or {}
@@ -232,9 +263,26 @@ def morphology_loss(
     return total, components
 
 
+def _pair_mean(per_pair: torch.Tensor, informative: torch.Tensor, informative_only: bool) -> torch.Tensor:
+    """Average per-pair losses. With ``informative_only``, pairs whose targets do not
+    differ (neutral pairs) are left out instead of diluting the mean with zeros."""
+    if not informative_only:
+        return per_pair.mean()
+    return per_pair.sum() / informative.sum().clamp_min(1)
+
+
 def counterfactual_loss(
     state: torch.Tensor, occupancy_target: torch.Tensor, layout: StateLayout,
-    material_target: torch.Tensor | None = None,
+    material_target: torch.Tensor | None = None, *, informative_only: bool = False,
+) -> torch.Tensor:
+    """Match signed occupancy changes and material swaps on affected voxels."""
+    function = _mps_compiled(_counterfactual_loss) if mps_training(state) else _counterfactual_loss
+    return function(state, occupancy_target, layout, material_target, informative_only=informative_only)
+
+
+def _counterfactual_loss(
+    state: torch.Tensor, occupancy_target: torch.Tensor, layout: StateLayout,
+    material_target: torch.Tensor | None = None, *, informative_only: bool = False,
 ) -> torch.Tensor:
     """Match signed occupancy changes and material swaps on affected voxels."""
     if len(state) < 2 or len(state) % 2 or len(occupancy_target) != len(state):
@@ -248,7 +296,7 @@ def counterfactual_loss(
     changed = target_change.abs() > 1e-6
     errors = (predicted_change - target_change).abs().flatten(1)
     changed = changed.flatten(1)
-    loss = ((errors * changed).sum(1) / changed.sum(1).clamp_min(1)).mean()
+    loss = _pair_mean((errors * changed).sum(1) / changed.sum(1).clamp_min(1), changed.any(1), informative_only)
     if material_target is not None:
         if material_target.shape != occupancy_target.shape:
             raise ValueError("counterfactual material targets must match occupancy targets")
@@ -261,13 +309,15 @@ def counterfactual_loss(
         source_change = change.gather(1, labels[::2, None]).squeeze(1)
         destination_change = change.gather(1, labels[1::2, None]).squeeze(1)
         errors = .5 * ((source_change + 1).abs() + (destination_change - 1).abs()).flatten(1)
-        loss = loss + ((errors * swapped).sum(1) / swapped.sum(1).clamp_min(1)).mean()
+        loss = loss + _pair_mean((errors * swapped).sum(1) / swapped.sum(1).clamp_min(1), swapped.any(1), informative_only)
     return loss
+
+
 
 
 def changed_voxel_loss(
     state: torch.Tensor, occupancy_target: torch.Tensor, layout: StateLayout,
-    material_target: torch.Tensor | None = None,
+    material_target: torch.Tensor | None = None, *, informative_only: bool = False,
 ) -> torch.Tensor:
     """Ablation of counterfactual_loss: same voxels, normalization and scale, scored per example.
 
@@ -281,7 +331,8 @@ def changed_voxel_loss(
     changed = ((target[1::2] - target[0::2]).abs() > 1e-6).repeat_interleave(2, 0).flatten(1)
     errors = (occupancy - target).abs().flatten(1)
     # Summing both members gives each voxel the same gradient scale as the difference loss.
-    loss = ((errors * changed).sum(1) / changed.sum(1).clamp_min(1)).view(-1, 2).sum(1).mean()
+    loss = _pair_mean(((errors * changed).sum(1) / changed.sum(1).clamp_min(1)).view(-1, 2).sum(1),
+                      changed[::2].any(1), informative_only)
     if material_target is not None:
         if material_target.shape != occupancy_target.shape:
             raise ValueError("changed-voxel material targets must match occupancy targets")
@@ -290,7 +341,8 @@ def changed_voxel_loss(
         swapped = swapped.repeat_interleave(2, 0).flatten(1)
         own = state[:, layout.material_slice].softmax(1).gather(1, labels[:, None]).squeeze(1)
         errors = (own - 1).abs().flatten(1)
-        loss = loss + .5 * ((errors * swapped).sum(1) / swapped.sum(1).clamp_min(1)).view(-1, 2).sum(1).mean()
+        loss = loss + .5 * _pair_mean(((errors * swapped).sum(1) / swapped.sum(1).clamp_min(1)).view(-1, 2).sum(1),
+                                      swapped[::2].any(1), informative_only)
     return loss
 
 

@@ -107,7 +107,8 @@ def base_reference(payload: dict, path, model, recipe: dict) -> dict:
     try:
         if path:
             with fork_rng(next(model.parameters()).device):
-                initialize_tree_family(path, model)
+                # A deepened model holds its specialist's rule with identity layers added.
+                initialize_tree_family(path, model, deepen=True)
             recipe = replay_recipe(payload, recipe)
         return {
             "model": {key: value.detach().cpu().clone() for key, value in model.state_dict().items()},

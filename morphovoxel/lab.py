@@ -124,7 +124,7 @@ class LabSession:
             model = NeuralCA3D(
                 layout.channels, int(config.get("model_width", 32)), genome_size,
                 float(config.get("fire_rate", 0.5)), context_channels,
-                hidden_layers=config.get("hidden_layers"),
+                hidden_layers=config.get("hidden_layers"), gene_modulation=bool(config.get("gene_modulation", False)),
             ).to(device).eval()
         # Keep optimizer/pool tensors off the GPU; load_state_dict copies model weights.
         checkpoint_sha256 = _load_model_weights(checkpoint, model, model_kind)

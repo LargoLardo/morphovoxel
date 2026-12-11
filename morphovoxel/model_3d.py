@@ -6,7 +6,26 @@ from torch import nn
 from torch.nn import functional as F
 
 from .config import resolve_hidden_layers
-from .perception_3d import perceive_3d
+from .perception_3d import compiled, mps_training, perceive_3d
+
+
+def _relu_offset(value: torch.Tensor, offset: torch.Tensor) -> torch.Tensor:
+    return F.relu(value + offset)
+
+
+def _relu_offset_scale(value: torch.Tensor, offset: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+    return F.relu((value + offset) * scale)
+
+
+def _living_update(state: torch.Tensor, delta: torch.Tensor, fire: torch.Tensor) -> torch.Tensor:
+    before = F.max_pool3d(state[:, :1], 3, stride=1, padding=1) > 0.1
+    updated = state + delta * fire * before
+    alive = before & (F.max_pool3d(updated[:, :1], 3, stride=1, padding=1) > 0.1)
+    return updated * alive
+
+
+def _modulate(hidden, gamma, beta):
+    return F.relu(hidden * (1 + gamma[..., None, None, None]) + beta[..., None, None, None])
 
 
 class _PointwiseConv3d(nn.Conv3d):
@@ -53,12 +72,15 @@ class NeuralCA3D(nn.Module):
         context_channels: int = 0,
         *,
         hidden_layers: list[int] | tuple[int, ...] | None = None,
+        gene_modulation: bool = False,
     ):
         super().__init__()
         if not 0 < fire_rate <= 1:
             raise ValueError("fire_rate must be in (0, 1]")
         if context_channels < 0:
             raise ValueError("context_channels must be non-negative")
+        if gene_modulation and not genome_size:
+            raise ValueError("gene_modulation needs genome inputs")
         self.channels, self.genome_size, self.context_channels, self.fire_rate = channels, genome_size, context_channels, fire_rate
         self.hidden_layers = resolve_hidden_layers(hidden, hidden_layers)
         widths = (channels * 5 + genome_size + context_channels, *self.hidden_layers)
@@ -68,6 +90,18 @@ class NeuralCA3D(nn.Module):
         self.update = nn.Sequential(*layers, _PointwiseConv3d(widths[-1], channels))
         nn.init.normal_(self.update[-1].weight, std=1e-3)
         nn.init.zeros_(self.update[-1].bias)
+        # Genome inputs alone only shift each first-layer unit. With gene_modulation they
+        # also scale it: h = ReLU(pre-activation * (1 + gene_scale(genome))), so a gene can
+        # change how strongly a unit responds to what the cell sees. Zero-initialized, it
+        # starts as exactly the unmodulated rule.
+        self.gene_scale = nn.Linear(genome_size, self.hidden_layers[0]) if gene_modulation else None
+        if self.gene_scale is not None:
+            nn.init.zeros_(self.gene_scale.weight)
+            nn.init.zeros_(self.gene_scale.bias)
+
+    @property
+    def gene_modulation(self) -> bool:
+        return self.gene_scale is not None
 
     def living_mask(self, state: torch.Tensor) -> torch.Tensor:
         return F.max_pool3d(state[:, :1], 3, stride=1, padding=1) > 0.1
@@ -106,20 +140,28 @@ class NeuralCA3D(nn.Module):
                 features = torch.cat((features, context.to(features)), 1)
         elif context is not None:
             raise ValueError("this model was created without environment context channels")
-        if prepared_conditioning is None:
+        mps = mps_training(state)
+        scale = None if self.gene_scale is None else (1 + self.gene_scale(genome.to(features)))[..., None, None, None]
+        if prepared_conditioning is None and scale is None:
             delta = self.update(features)
         else:
             layers = iter(self.update)
-            delta = next(layers)(features, prepared_conditioning=prepared_conditioning)
+            first = next(layers)
+            if prepared_conditioning is not None and mps and isinstance(self.update[1], nn.ReLU):
+                weight, offset = prepared_conditioning
+                value = first._affine(features, weight, None)
+                delta = compiled(_relu_offset)(value, offset) if scale is None else compiled(_relu_offset_scale)(value, offset, scale)
+                next(layers)  # the ReLU just applied
+            else:
+                delta = first(features) if prepared_conditioning is None else first(features, prepared_conditioning=prepared_conditioning)
+                if scale is not None:
+                    delta = delta * scale  # scales the pre-activation; the ReLU comes next
             for layer in layers:
                 delta = layer(delta)
         fire = torch.rand_like(state[:, :1]) <= self.fire_rate if fire_mask is None else fire_mask
         if fire.shape != state[:, :1].shape:
             raise ValueError("fire_mask must have shape [B,1,D,H,W]")
-        before = self.living_mask(state)
-        updated = state + delta * fire * before
-        alive = before & self.living_mask(updated)
-        return updated * alive
+        return (compiled(_living_update) if mps else _living_update)(state, delta, fire)
 
 
 class TreeFamilyNCA3D(nn.Module):
@@ -210,16 +252,18 @@ class TreeFamilyNCA3D(nn.Module):
                 features = torch.cat((features, context.to(features)), 1)
         elif context is not None:
             raise ValueError("this model was created without environment context channels")
-        hidden = F.relu(self.shared(features) if prepared_conditioning is None else
-                        self.shared(features, prepared_conditioning=prepared_conditioning))
+        mps = mps_training(state)
+        if prepared_conditioning is not None and mps:
+            weight, offset = prepared_conditioning
+            hidden = compiled(_relu_offset)(self.shared._affine(features, weight, None), offset)
+        else:
+            hidden = F.relu(self.shared(features) if prepared_conditioning is None else
+                            self.shared(features, prepared_conditioning=prepared_conditioning))
         hidden = self.hidden_update(hidden)
         gamma, beta, head_weight, head_bias = self.prepare_genome(genome) if prepared_genome is None else prepared_genome
-        modulated = F.relu(hidden * (1 + gamma[..., None, None, None]) + beta[..., None, None, None])
+        modulated = (compiled(_modulate) if mps else _modulate)(hidden, gamma, beta)
         delta = torch.bmm(head_weight, modulated.flatten(2)).reshape_as(state) + head_bias[..., None, None, None]
         fire = torch.rand_like(state[:, :1]) <= self.fire_rate if fire_mask is None else fire_mask
         if fire.shape != state[:, :1].shape:
             raise ValueError("fire_mask must have shape [B,1,D,H,W]")
-        before = self.living_mask(state)
-        updated = state + delta * fire * before
-        alive = before & self.living_mask(updated)
-        return updated * alive
+        return (compiled(_living_update) if mps else _living_update)(state, delta, fire)

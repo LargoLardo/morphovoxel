@@ -20,6 +20,8 @@ fresh_fraction: 0.25
 damage_probability: 0.5
 damage_types: [sphere, cuboid, top]
 damage_severities: [0.1, 0.25, 0.5]
+# Severity is a share of the tree, not of the 16^3 grid (where 0.1 erased ~80% of a tree).
+damage_scale: organism
 damage_min_age: 64
 learning_rate: 0.0003
 gradient_clip: 1.0
