@@ -217,7 +217,17 @@ radius-scaled targets):
 - *Gradient checkpointing over steps*: peak memory 9.1 to 2.1 GB at +65-90% time,
   with exactly the same loss and gradients when update masks are drawn up front.
   Makes batch 8-32 practical. About half a day.
-- *Active blocks, prototyped (not in the repo)*: each step, list the 4^3 blocks that
+- *Active blocks, now `active_blocks: 4`*: the prototype below became an opt-in model
+  setting. Each step reads the active count once (one GPU-to-CPU wait) and sizes the
+  list to fit, rounded up to a sixteenth of all blocks, so it can never overflow; that
+  read costs about 14% of the rollout gain. Two 32^3 weeping-specialist runs from the
+  same seed (warm start, 16^3 horizons, batch 4, 450 updates): steady-state time per
+  update 371 ms dense against 305 ms with blocks (1.22x), driver memory 6.1 GB against
+  3.1-4.1 GB, and the same loss curve (identical for the first updates, then within
+  float noise: mean loss 2.673 against 2.655 over updates 151-300). The whole update
+  gains less than the rollout alone because losses, the pool and the optimizer step
+  do not shrink. The prototype, which sized its list from a dry run:
+  each step, list the 4^3 blocks that
   hold living cells on the GPU in a fixed-length list (no CPU wait), compute
   neighbour readings only for listed blocks (torch.compile fuses the stencil into the
   gather), run the network only there, and scatter back. Exact, since cells outside
