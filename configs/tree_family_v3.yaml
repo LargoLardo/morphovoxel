@@ -1,0 +1,90 @@
+# Gene variation from a single-tree specialist with the two architecture changes that
+# won the comparison in reports/architecture.md: the ablations' pair_on recipe
+# (configs/tree_family.yaml, family_curriculum: variation) plus
+#   steer_style      cells read x/y gradients in the frame their style turns the tree
+#                    to, so one rule grows every orientation (the fixed training styles
+#                    and both benchmark styles are quarter turns of each other)
+#   gene_modulation  genes also scale each first-layer unit, not only shift it
+# On weeping, seed 0, against the published architecture: gene response +0.115
+# [+0.073, +0.161], shape IoU +0.141 [+0.125, +0.158], base IoU .990. The web app
+# cannot run these models yet. Training, benchmark and gates are unchanged.
+run_name: tree_family_v3
+model_kind: tree_family
+environment_conditioning: true
+initialize_from_checkpoint: runs/ABL_specialist/checkpoints/best.pt
+steer_style: true
+gene_modulation: true
+# full: basics then variation; basics / variation / transition / gene_transition: only that part.
+# variation and gene_transition follow the input checkpoint: one tree type for
+# a specialist, all four for a family model. Architecture is inherited.
+family_curriculum: variation
+# Both transition modes grow the source before switching, retaining its voxel state.
+transition_source_steps: 128
+# Family transitions: 50% edits, 25% bases, 25% learned variation.
+# Gene transitions: 25% edits, 25% holds, 25% bases, 25% learned variation.
+# Retain edited gene states for long sessions; ordinary rehearsal keeps fresh_fraction.
+transition_fresh_fraction: 0.0625
+# Half of live pairs practice the original base <-> an edited gene value.
+# Other pairs practice edits between varied values; base rehearsal is separate.
+base_transition_fraction: 0.5
+# Gene-transition best.pt must also pass max -> min -> base live sessions.
+transition_validation_source_steps: 512
+transition_validation_steps: 1024
+# Variation uses one base-only batch per four batches, in addition to neutral pairs.
+# Variation and transitions protect the original base across checkpoint handoffs.
+# Best checkpoints may lose at most .05 IoU/material accuracy or gain .05 drift
+# per family/group. The legacy option name also applies to variation/full.
+transition_retention_tolerance: 0.05
+basic_family_fraction: 0.25
+family_style_seeds: [0, 970806, 1941611, 2912417]
+neutral_fraction: 0.25
+combination_start_fraction: 0.25
+# Among nonneutral pairs, retain isolated genes on familiar styles and mix
+# intermediate values with full-range endpoint pairs throughout variation.
+isolated_gene_fraction: 0.5
+interior_gene_fraction: 0.5
+seed: 42
+device: auto
+world_size: 16
+batch_size: 8
+materials: 4
+hidden_channels: 8
+model_width: 64
+# Optional: hidden_layers: [32, 32] (must match the initialization checkpoint).
+fire_rate: 0.5
+iterations: 8000
+rollout_steps: [24, 48]
+pool_size: 0  # Auto: 16 for a specialist's genes, 64 for all families.
+fresh_fraction: 0.25
+learning_rate: 0.0003
+gradient_clip: 1.0
+state_limit: 4.0
+loss_weights: {occupancy: 1.0, material: 0.2, leakage: 0.5, occupancy_range: 2.0, magnitude: 0.01, soft_dice: 1.0, soft_iou: 0.5, distance: 0.5, height: 0.25, width: 0.25, volume: 0.5, centroid: 0.25, trunk_dice: 0.25, branch_dice: 2.0, leaf_dice: 1.0}
+minimum_branch_voxels: 8
+minimum_leaf_voxels: 8
+counterfactual_weight: 1.0
+# One paired batch per update by default; opt into accumulation for larger
+# effective batches at the cost of more training time per iteration.
+gradient_accumulation: false
+gradient_accumulation_steps: 1
+train_light_tropism: false
+persistence_steps: [16, 32]
+persistence_weight: 1.0
+initial_genome_span: 0.15
+genome_widen_fraction: 0.45
+# Keep this stage focused on genome separation. Environmental variation is
+# introduced deliberately by tree_environment.yaml after regeneration.
+environment_start_fraction: 1.0
+validation_steps: 256
+validation_every: 500
+validation_fire_seeds: [100042, 100043]
+validation_random_count: 2
+validation_interpolation_steps: 2
+validation_mutation_count: 2
+validation_mutation_strength: 0.15
+validation_min_steps: 256
+validation_recovery_steps: 64
+validation_min_recovery_steps: 64
+validation_aggregation: worst
+archive_min_validation_steps: 512
+archive_min_recovery_steps: 128

@@ -14,6 +14,9 @@ is the ablations' pair_on recipe (configs/tree_family.yaml, variation curriculum
   steered_modulated  both of the above
   v2                 configs/tree_family_v2.yaml: the six opt-in training fixes
   combined           v2 + steer_style + gene_modulation + state_clamp
+  steered_clip5/20   steered with gradient_clip 5 or 20 instead of 1
+  steered_pair3      steered with counterfactual_weight 3
+  steered_modulated_clamp / _fresh   steered_modulated plus state_clamp, or fresh_fraction 0.0625
 
 Runs are runs/ARCH_<arm>_s<seed>. Finished steps are skipped and an interrupted run
 resumes from its latest checkpoint. Writes runs/ARCHITECTURE/summary.md, with paired
@@ -44,6 +47,12 @@ ARMS = {  # arm: (recipe, changes)
     "steered_modulated": ("pair_on", {"steer_style": True, "gene_modulation": True}),
     "v2": ("v2", {}),
     "combined": ("v2", {"steer_style": True, "gene_modulation": True, "state_clamp": True}),
+    # Rebalancing gene batches against base rehearsal, and v2's parts one at a time.
+    "steered_clip5": ("pair_on", {"steer_style": True, "gradient_clip": 5.0}),
+    "steered_clip20": ("pair_on", {"steer_style": True, "gradient_clip": 20.0}),
+    "steered_pair3": ("pair_on", {"steer_style": True, "counterfactual_weight": 3.0}),
+    "steered_modulated_clamp": ("pair_on", {"steer_style": True, "gene_modulation": True, "state_clamp": True}),
+    "steered_modulated_fresh": ("pair_on", {"steer_style": True, "gene_modulation": True, "fresh_fraction": 0.0625}),
 }
 METRICS = ("gene_response", "mean_iou", "worst_iou", "base_iou_style42", "dead_cases", "max_state", "mean_drift")
 

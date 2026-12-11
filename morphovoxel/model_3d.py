@@ -122,6 +122,12 @@ class NeuralCA3D(nn.Module):
             raise ValueError("gene_modulation and steer_style need genome inputs")
         if state_clamp is not None and not state_clamp > 0:
             raise ValueError("state_clamp must be a positive limit")
+        if steer_style and context_channels:
+            # Environment inputs include sideways gravity and wind arrows in grid
+            # directions; steering would read them in the wrong frame. See
+            # reports/architecture.md, "Limits of steering".
+            raise ValueError("steer_style does not yet turn the environment's horizontal gravity and wind inputs; "
+                             "use it without environment context")
         # steer_style reads gradients in the frame its style turns the tree to;
         # state_clamp bounds every step's state (see _steer and _clamp_state).
         self.steer_style, self.state_clamp = steer_style, state_clamp
@@ -234,6 +240,12 @@ class TreeFamilyNCA3D(nn.Module):
             raise ValueError("tree family dimensions are invalid")
         if state_clamp is not None and not state_clamp > 0:
             raise ValueError("state_clamp must be a positive limit")
+        if steer_style and context_channels:
+            # Environment inputs include sideways gravity and wind arrows in grid
+            # directions; steering would read them in the wrong frame. See
+            # reports/architecture.md, "Limits of steering".
+            raise ValueError("steer_style does not yet turn the environment's horizontal gravity and wind inputs; "
+                             "use it without environment context")
         self.steer_style, self.state_clamp = steer_style, state_clamp
         self.channels = channels
         self.genome_size = genome_size

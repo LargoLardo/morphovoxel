@@ -71,7 +71,7 @@ def _organism_mask(state, severity, kind, seed, grid) -> torch.Tensor:
         # A box grown one face at a time from the centre (whole cube shells overshoot
         # by tens of cells), stopping at the size closest to the wanted cell count.
         low, high = centre.clone(), centre.clone()
-        limit = torch.tensor(living.shape, dtype=torch.float32) - 1
+        limit = torch.tensor(living.shape, dtype=torch.float32, device=cells.device) - 1
         box = lambda: (int(((cells >= low) & (cells <= high)).all(1).sum()), low.clone(), high.clone())
         previous = current = box()
         face = int(torch.randint(6, (1,), generator=generator))

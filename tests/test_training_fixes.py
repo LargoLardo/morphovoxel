@@ -469,3 +469,31 @@ def test_steered_clamped_runs_train_and_reopen_for_the_benchmark(small_variation
                  "gene_modulation": True})
     model = LabSession.from_run(run, requested_device="cpu", requested_checkpoint="latest.pt").model
     assert model.steer_style and model.state_clamp == 4.0 and model.gene_modulation
+
+
+def test_v3_config_is_the_pair_on_arm_plus_steering_and_modulation():
+    base = load_config(ROOT / "configs/tree_family.yaml")
+    base.update(family_curriculum="variation", initialize_from_checkpoint="runs/ABL_specialist/checkpoints/best.pt")
+    v3 = load_config(ROOT / "configs/tree_family_v3.yaml")
+    assert {key for key in {*base, *v3} if base.get(key) != v3.get(key)} == {"run_name", "steer_style", "gene_modulation"}
+    assert v3["steer_style"] is True and v3["gene_modulation"] is True
+
+
+def test_steering_refuses_environment_inputs_until_their_arrows_are_turned():
+    from morphovoxel.model_3d import TreeFamilyNCA3D
+
+    with pytest.raises(ValueError, match="horizontal gravity and wind"):
+        NeuralCA3D(13, 16, 15, 0.5, 12, steer_style=True)
+    with pytest.raises(ValueError, match="horizontal gravity and wind"):
+        TreeFamilyNCA3D(13, 16, 15, 0.5, 12, 4, steer_style=True)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_organism_damage_runs_on_every_device(device):
+    from morphovoxel.damage import damage_3d
+
+    state = _grown_state().to(device)
+    for kind in ("sphere", "cuboid", "plane", "top", "core", "branch", "dropout"):
+        damaged, mask = damage_3d(state, 0.25, kind, 5, scale="organism")
+        assert damaged.device.type == mask.device.type == torch.device(device).type
+        assert mask.any(), kind
