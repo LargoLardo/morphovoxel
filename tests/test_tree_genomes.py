@@ -54,7 +54,15 @@ def test_conifer_target_is_a_closed_cone_that_every_shape_gene_changes():
                   for z in range(16)]
         widest = int(np.argmax(widths))
         assert widths[widest] >= 5 and widths[layers[0]] <= 2
-        assert all(widths[z] <= widths[z + 1] for z in range(layers[0], widest))
+        # Tiers may leave gaps, but no layer is wider than the widest one below it.
+        assert all(widths[z] <= max(widths[z + 1:widest + 1]) for z in range(layers[0], widest))
+        # The trunk runs up through the crown (version 8), not only below it.
+        leafy = [z for z in range(16) if widths[z]]
+        assert any((materials[z] == 1).any() for z in range(leafy[0] + 1, leafy[-1]))
+    # In the default tree the tiers are spaced: some crown layer shows bare trunk.
+    occupancy, materials = make_tree_target(TreeGenome(family="conifer", style_seed=42), 16)
+    crown = [z for z in range(16) if (materials[z] == 3).any()]
+    assert any((materials[z] == 1).any() and (materials[z] == 3).sum() < 4 for z in range(crown[0] + 1, crown[-1]))
     neutral = make_tree_target(TreeGenome(family="conifer", style_seed=42), 16)[0]
     for name in names:
         if name == "light_tropism":
@@ -80,9 +88,10 @@ def _target_set():
 
 
 def test_16_cube_targets_are_unchanged_by_radius_scaling():
-    """Target version 7 scales radii with the grid; at 16^3 (the benchmark's size)
-    every target must stay byte-identical to version 6. Change this digest only
-    with a new target version and a note on what moved."""
+    """Pins every 16^3 target (the benchmark's size). Version 7 scaled radii with the
+    grid and left 16^3 byte-identical; version 8 changed only the conifer (spaced
+    tiers, trunk through the crown; the other families are checked separately below).
+    Change this digest only with a new target version and a note on what moved."""
     import hashlib
 
     digest = hashlib.sha256()
@@ -90,7 +99,20 @@ def test_16_cube_targets_are_unchanged_by_radius_scaling():
         occupancy, materials = make_tree_target(genome, 16, environment)
         digest.update(occupancy.tobytes())
         digest.update(materials.tobytes())
-    assert digest.hexdigest() == "8f8f07361272bcee55077455a50f3a0a059c76e0a24eb36096a0baf7498f3f6b"
+    assert digest.hexdigest() == "294d882a96c865d6085336cad6ef25794891f128cb260cd1932f06e44a7baba2"
+
+
+def test_version_8_changed_only_the_conifer():
+    """The other families' 16^3 targets are byte-identical to version 7's (and 6's)."""
+    import hashlib
+
+    digest = hashlib.sha256()
+    for genome, environment in _target_set():
+        if genome.family != "conifer":
+            occupancy, materials = make_tree_target(genome, 16, environment)
+            digest.update(occupancy.tobytes())
+            digest.update(materials.tobytes())
+    assert digest.hexdigest() == "688834a8130929648a8a488cdc3e2e1a48bd9db59d876b7601c7d3739070d6c1"
 
 
 @pytest.mark.parametrize("family", ["weeping", "conifer", "broad_canopy", "branching"])

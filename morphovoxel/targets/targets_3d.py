@@ -9,13 +9,15 @@ import numpy as np
 from ..environment import ENVIRONMENT_CHANNELS, EnvironmentSpec, make_environment_context
 from ..genomes import TreeGenome
 
-TREE_TARGET_VERSION = 7
+TREE_TARGET_VERSION = 8
 # Earlier versions share the model layout, but their pooled targets and
 # validation scores must be rebuilt when training resumes. Version 6 reshaped
 # the conifer into a closed cone of whorls; the other families are unchanged.
 # Version 7 scales radii with grids above 16^3 (size / 16), so larger grids keep
-# the same proportions; targets up to 16^3 are unchanged.
-TREE_TARGET_COMPATIBLE_VERSIONS = (3, 4, 5, 6, TREE_TARGET_VERSION)
+# the same proportions; targets up to 16^3 are unchanged. Version 8 spaces the
+# conifer's tiers so the trunk shows between them, and keeps the trunk inside the
+# crown; the other families are unchanged.
+TREE_TARGET_COMPATIBLE_VERSIONS = (3, 4, 5, 6, 7, TREE_TARGET_VERSION)
 
 
 @lru_cache(maxsize=16)
@@ -84,6 +86,9 @@ def _seed_component(mask: np.ndarray, seed: tuple[int, int, int]) -> np.ndarray:
     return kept
 
 
+CONIFER_CROWN = (0.14, 0.86)  # lowest tier and spire start, as fractions of the trunk
+
+
 def _conifer_crown(
     shape: tuple[int, int, int],
     center: np.ndarray,
@@ -96,10 +101,10 @@ def _conifer_crown(
     shift: np.ndarray,
     scale: float = 1.0,
 ) -> np.ndarray:
-    """Needles of a conifer: stacked whorl skirts narrowing to a closed spire.
+    """Needles of a conifer: tiers of whorl skirts narrowing to a closed spire.
 
-    ``reach`` is the widest skirt's radius, ``fullness`` (0 to 1) thickens the
-    skirts until they merge, ``sturdiness`` (trunk thickness above its minimum)
+    ``reach`` is the widest skirt's radius, ``fullness`` (0 to 1) thickens and
+    widens the skirts, ``sturdiness`` (trunk thickness above its minimum)
     deepens them a little as it does other families' foliage, ``shift``
     offsets the crown sideways, and ``scale`` (size / 16) scales thicknesses.
     """
@@ -111,14 +116,20 @@ def _conifer_crown(
     slope = 0.3 - 0.5 * genome.value("branch_inclination")
     # Neighbouring columns of a skirt differ in height by up to |slope|; at least
     # 1 + |slope| thick, they always share a layer, so each skirt is face-connected.
-    thickness = max(1 + abs(slope), (1 + abs(slope) + 1.2 * fullness + 0.3 * sturdiness) * scale)
-    crown_base, crown_top = 0.28, 0.82
+    crown_base, crown_top = CONIFER_CROWN
+    # Tiers leave about a voxel between them, where the trunk shows, unless that would
+    # make them too thin to stay connected (dense or short crowns close up). A sturdier
+    # trunk carries thicker tiers, as it carries fuller foliage in the other families.
+    spacing = (center[0] - top[0]) * (crown_top - crown_base) / max(1, whorls - 1)
+    full = (1 + abs(slope) + 1.2 * fullness + 0.3 * sturdiness) * scale
+    thickness = max(1 + abs(slope), min(full, spacing - scale + 0.6 * sturdiness * scale))
     for index in range(whorls):
         level = index / max(1, whorls - 1)
         fraction = crown_base + (crown_top - crown_base) * level
         on_trunk = center + (top - center) * fraction
         middle = on_trunk + shift * (1 - 0.5 * level)
-        radius = 0.9 * scale + (reach - 0.9 * scale) * (1 - fraction) / (1 - crown_base)
+        # Fuller foliage also widens each tier (canopy spread), now that tiers stay apart.
+        radius = (0.9 * scale + (reach - 0.9 * scale) * (1 - fraction) / (1 - crown_base)) * (0.85 + 0.3 * fullness)
         distance = np.sqrt((yy - middle[1]) ** 2 + (xx - middle[2]) ** 2)
         # A slightly irregular, style-dependent outline instead of a perfect disc.
         angle = np.arctan2(yy - middle[1], xx - middle[2])
@@ -283,5 +294,10 @@ def make_tree_target(
     materials = np.zeros_like(occupancy, dtype=np.int64)
     materials[trunk | roots] = 1
     materials[branches] = 2
-    materials[leaves] = 3
+    if genome.family == "conifer":
+        # The trunk runs up through the crown to the spire, as in a real conifer.
+        spire = center[0] - (center[0] - top[0]) * CONIFER_CROWN[1]
+        materials[leaves & ~(trunk & (np.arange(size)[:, None, None] >= spire))] = 3
+    else:
+        materials[leaves] = 3
     return occupancy.astype(np.float32), materials
