@@ -36,6 +36,9 @@ ARMS = {
     # Twice the live edits, no holds; base and variation rehearsal unchanged.
     "gt_edit50": {"family_curriculum": "gene_transition",
                   "transition_batch_mix": {"neutral": .25, "variation": .25, "hold": 0., "edit": .5}},
+    # Twice the variation rehearsal (fresh gene growth), fewer holds; edits unchanged.
+    "gt_mix": {"family_curriculum": "gene_transition",
+               "transition_batch_mix": {"neutral": .2, "variation": .4, "hold": .15, "edit": .25}},
 }
 
 
