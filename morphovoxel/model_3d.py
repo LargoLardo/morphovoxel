@@ -42,6 +42,33 @@ def _steer(features: torch.Tensor, style: torch.Tensor) -> torch.Tensor:
     return torch.stack((grouped[:, :, 0], cosine * x + sine * y, cosine * y - sine * x, grouped[:, :, 3], grouped[:, :, 4]), 2).flatten(1, 2)
 
 
+def _blockify(x: torch.Tensor, block: int) -> torch.Tensor:
+    """[B, F, D, H, W] -> [B * blocks, F, block^3], blocks in (d, h, w) order per organism."""
+    batch, features, depth, height, width = x.shape
+    return (x.view(batch, features, depth // block, block, height // block, block, width // block, block)
+            .permute(0, 2, 4, 6, 1, 3, 5, 7).reshape(-1, features, block ** 3))
+
+
+def _unblockify(x: torch.Tensor, shape: torch.Size, block: int) -> torch.Tensor:
+    batch, features, depth, height, width = shape
+    return (x.view(batch, depth // block, height // block, width // block, features, block, block, block)
+            .permute(0, 4, 1, 5, 2, 6, 3, 7).reshape(shape))
+
+
+def _block_features(state: torch.Tensor, index: torch.Tensor, block: int, style: torch.Tensor | None) -> torch.Tensor:
+    # Compiled on Metal, the stencil is computed only for the gathered blocks.
+    features = perceive_3d(state)
+    if style is not None:
+        features = _steer(features, style)
+    return _blockify(features, block).index_select(0, index)
+
+
+def _block_update(state: torch.Tensor, hidden: torch.Tensor, index: torch.Tensor, fire: torch.Tensor,
+                  block: int) -> torch.Tensor:
+    delta = hidden.new_zeros(state[:, :1].numel() // block ** 3, state.shape[1], block ** 3)
+    return _living_update(state, _unblockify(delta.index_copy(0, index, hidden), state.shape, block), fire)
+
+
 def _clamp_state(state: torch.Tensor, limit: float) -> torch.Tensor:
     """Occupancy in [0, 1] and every other channel within +-limit."""
     return torch.cat((state[:, :1].clamp(0, 1), state[:, 1:].clamp(-limit, limit)), 1)
@@ -62,6 +89,7 @@ def model_options(config: dict) -> dict:
         "gene_modulation": bool(config.get("gene_modulation", False)),
         "steer_style": bool(config.get("steer_style", False)),
         "state_clamp": float(clamp) if clamp else None,
+        "active_blocks": int(config.get("active_blocks") or 0) or None,
     }
 
 
@@ -112,10 +140,13 @@ class NeuralCA3D(nn.Module):
         gene_modulation: bool = False,
         steer_style: bool = False,
         state_clamp: float | None = None,
+        active_blocks: int | None = None,
     ):
         super().__init__()
         if not 0 < fire_rate <= 1:
             raise ValueError("fire_rate must be in (0, 1]")
+        if active_blocks is not None and not 2 <= active_blocks <= 16:
+            raise ValueError("active_blocks is a block edge length from 2 to 16")
         if context_channels < 0:
             raise ValueError("context_channels must be non-negative")
         if (gene_modulation or steer_style) and not genome_size:
@@ -131,6 +162,9 @@ class NeuralCA3D(nn.Module):
         # steer_style reads gradients in the frame its style turns the tree to;
         # state_clamp bounds every step's state (see _steer and _clamp_state).
         self.steer_style, self.state_clamp = steer_style, state_clamp
+        # With gradients on, run the per-cell network only on blocks of this edge that
+        # hold living cells (see _block_forward); the result equals the dense step.
+        self.active_blocks = active_blocks
         self.channels, self.genome_size, self.context_channels, self.fire_rate = channels, genome_size, context_channels, fire_rate
         self.hidden_layers = resolve_hidden_layers(hidden, hidden_layers)
         widths = (channels * 5 + genome_size + context_channels, *self.hidden_layers)
@@ -176,6 +210,9 @@ class NeuralCA3D(nn.Module):
     ) -> torch.Tensor:
         if state.ndim != 5 or state.shape[1] != self.channels:
             raise ValueError("state must have shape [B,C,D,H,W]")
+        if (self.active_blocks and torch.is_grad_enabled()
+                and all(length % self.active_blocks == 0 for length in state.shape[2:])):
+            return self._block_forward(state, genome, context, fire_mask, prepared_conditioning)
         features = perceive_3d(state)
         if self.genome_size:
             if genome is None or genome.shape != (state.shape[0], self.genome_size):
@@ -216,6 +253,58 @@ class NeuralCA3D(nn.Module):
         updated = (compiled(_living_update) if mps else _living_update)(state, delta, fire)
         return updated if self.state_clamp is None else _clamp_state(updated, self.state_clamp)
 
+    def _block_forward(self, state, genome, context, fire_mask, prepared_conditioning) -> torch.Tensor:
+        """The same step, with the network run only on blocks that hold living cells.
+
+        A cell outside the living region has its update multiplied by zero, so skipping
+        it changes nothing. Each step counts the active blocks (one GPU-to-CPU read) and
+        lists them in a buffer rounded up to a sixteenth of all blocks, so the compiled
+        kernels see few distinct sizes. Pays off on grids above 16^3, where trees fill
+        a small share of the blocks (reports/architecture.md, "Scaling to 32^3").
+        """
+        block = self.active_blocks
+        if self.genome_size and (genome is None or genome.shape != (state.shape[0], self.genome_size)):
+            raise ValueError("genome must have shape [B, genome_size]")
+        if self.context_channels:
+            if context is None or context.shape != (state.shape[0], self.context_channels, *state.shape[2:]):
+                raise ValueError("context must have shape [B, context_channels, D, H, W]")
+        elif context is not None:
+            raise ValueError("this model was created without environment context channels")
+        mps = mps_training(state)
+        active = _blockify(self.living_mask(state), block).any(2).flatten()
+        total = active.numel()
+        bucket = max(1, total // 16)
+        capacity = min(total, max(1, -(-int(active.sum()) // bucket)) * bucket)
+        # Active blocks first; the rest of the buffer holds idle blocks, masked below.
+        index = torch.topk(active.to(state.dtype), capacity, sorted=False).indices
+        organism = index // (total // state.shape[0])
+        style = genome[:, -2:].to(state) if self.steer_style else None
+        hidden = (compiled(_block_features) if mps else _block_features)(state, index, block, style)
+        first, perceived = self.update[0], self.channels * 5
+        if prepared_conditioning is not None:
+            weight, offset = prepared_conditioning
+            offset = (offset.flatten(2)[organism] if offset.shape[2:] == (1, 1, 1)
+                      else _blockify(offset, block).index_select(0, index))
+        else:
+            weight = first.weight[:, :perceived]
+            offset = first.bias[None, :, None]
+            if self.genome_size:
+                genes = first.weight[:, perceived:perceived + self.genome_size, 0, 0, 0]
+                offset = offset + (genome.to(state) @ genes.T)[organism][..., None]
+            if self.context_channels:
+                surroundings = _blockify(context.to(state), block).index_select(0, index)
+                offset = offset + F.conv1d(surroundings, first.weight[:, perceived + self.genome_size:].flatten(2))
+        hidden = F.conv1d(hidden, weight.flatten(2)) + offset
+        if self.gene_scale is not None:
+            hidden = hidden * (1 + self.gene_scale(genome.to(state)))[organism][..., None]
+        for layer in self.update[1:]:
+            hidden = F.relu(hidden) if isinstance(layer, nn.ReLU) else F.conv1d(hidden, layer.weight.flatten(2), layer.bias)
+        fire = torch.rand_like(state[:, :1]) <= self.fire_rate if fire_mask is None else fire_mask
+        if fire.shape != state[:, :1].shape:
+            raise ValueError("fire_mask must have shape [B,1,D,H,W]")
+        updated = (compiled(_block_update) if mps else _block_update)(state, hidden, index, fire, block)
+        return updated if self.state_clamp is None else _clamp_state(updated, self.state_clamp)
+
 
 class TreeFamilyNCA3D(nn.Module):
     """Tree-family NCA with shared perception and explicit genome modulation."""
@@ -232,10 +321,13 @@ class TreeFamilyNCA3D(nn.Module):
         hidden_layers: list[int] | tuple[int, ...] | None = None,
         steer_style: bool = False,
         state_clamp: float | None = None,
+        active_blocks: int | None = None,
     ):
         super().__init__()
         if not 0 < fire_rate <= 1:
             raise ValueError("fire_rate must be in (0, 1]")
+        if active_blocks:
+            raise ValueError("active_blocks runs specialist and gene models (NeuralCA3D), not tree_family models")
         if family_count < 2 or genome_size <= family_count or context_channels < 0:
             raise ValueError("tree family dimensions are invalid")
         if state_clamp is not None and not state_clamp > 0:

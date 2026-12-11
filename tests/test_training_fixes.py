@@ -560,3 +560,86 @@ def test_a_larger_grid_specialist_starts_from_a_smaller_ones_weights(tmp_path):
     with pytest.raises(Exception, match="hidden_layers|width|shape|size"):
         train({**config, "run_name": "wider", "world_size": 16, "model_width": 8,
                "initialize_from_checkpoint": str(source)})
+
+
+def _block_case(device, *, genome_size=0, context_channels=0, size=8, **options):
+    torch.manual_seed(7)
+    # Double precision on the CPU, so rounding cannot hide a real difference; Metal has no float64.
+    dtype = torch.float64 if device == "cpu" else torch.float32
+    plain = NeuralCA3D(13, 16, genome_size, 0.5, context_channels, **options).to(device, dtype)
+    blocks = NeuralCA3D(13, 16, genome_size, 0.5, context_channels, active_blocks=4, **options).to(device, dtype)
+    with torch.no_grad():
+        for parameter in plain.parameters():
+            parameter.normal_(0, 0.3)
+    blocks.load_state_dict(plain.state_dict())
+    state = torch.zeros(2, 13, size, size, size)
+    state[:, :, 1:4, 1:4, 1:4] = torch.rand(2, 13, 3, 3, 3)  # a small tree: most blocks stay idle
+    state[1, :, 5:7, 5:7, 5:7] = torch.rand(13, 2, 2, 2)
+    genome = torch.randn(2, genome_size) if genome_size else None
+    context = torch.randn(2, context_channels, size, size, size) if context_channels else None
+    move = lambda tensor: None if tensor is None else tensor.to(device, dtype)
+    return plain, blocks, move(state), move(genome), move(context)
+
+
+BLOCK_OPTIONS = [
+    {}, {"genome_size": 15}, {"genome_size": 15, "steer_style": True, "gene_modulation": True},
+    {"genome_size": 15, "context_channels": 4}, {"state_clamp": 2.0, "hidden_layers": [16, 8]},
+]
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("options", BLOCK_OPTIONS, ids=["specialist", "genes", "steered", "context", "deep-clamped"])
+@pytest.mark.parametrize("prepared", [False, True], ids=["plain", "prepared"])
+def test_active_blocks_give_the_dense_step_and_gradients(device, options, prepared):
+    from functools import partial
+
+    plain, blocks, state, genome, context = _block_case(device, **options)
+    fire = (torch.rand(2, 1, 8, 8, 8) < 0.5).to(device)
+    results = []
+    for model in (plain, blocks):
+        model.zero_grad()
+        step = model
+        if prepared:
+            fixed = context if context is not None else state.new_empty((2, 0, 1, 1, 1))
+            if not model.genome_size and context is None:
+                pytest.skip("nothing to prepare without genes or context")
+            step = partial(model, prepared_conditioning=model.prepare_conditioning(genome, fixed))
+        current = state.clone().requires_grad_()
+        out = current
+        for _ in range(3):
+            out = step(out, genome, context, fire) if context is not None else step(out, genome, fire_mask=fire)
+        out.square().sum().backward()
+        results.append((out.detach(), current.grad, [p.grad for p in model.parameters()]))
+    (dense, dense_input, dense_grads), (sparse, sparse_input, sparse_grads) = results
+    # Same maths, different summation order: float rounding only, relative to each tensor's size.
+    tolerance = 1e-10 if device == "cpu" else 2e-5
+    for got, want in ((sparse, dense), (sparse_input, dense_input), *zip(sparse_grads, dense_grads)):
+        assert float((got - want).abs().max()) <= tolerance * max(1.0, float(want.abs().max()))
+
+
+def test_active_blocks_stay_dense_without_gradients_or_on_odd_grids(monkeypatch):
+    _, blocks, state, _, _ = _block_case("cpu")
+    calls = []
+    monkeypatch.setattr(blocks, "_block_forward", lambda *args: calls.append(1) or args[0])
+    with torch.no_grad():
+        blocks(state)  # validation and the benchmark run the dense step
+    odd = state.new_zeros(1, 13, 6, 6, 6)
+    blocks(odd)  # 6 is not a multiple of 4
+    assert calls == []
+    blocks(state)
+    assert calls == [1]
+    with pytest.raises(ValueError, match="2 to 16"):
+        NeuralCA3D(13, 16, 0, 0.5, active_blocks=1)
+
+
+def test_active_blocks_train_a_specialist_and_refuse_family_models(small_variation, tmp_path):
+    from morphovoxel.model_3d import TreeFamilyNCA3D
+
+    run = train({
+        "runs_root": str(tmp_path), "device": "cpu", "materials": 4, "hidden_channels": 1, "world_size": 16,
+        "batch_size": 2, "pool_size": 2, "iterations": 2, "rollout_steps": 2, "persistence_steps": 1,
+        "validation_steps": 0, "model_kind": "tree_specialist", "run_name": "blocks", "active_blocks": 4,
+    })
+    assert (run / "checkpoints/latest.pt").is_file()
+    with pytest.raises(ValueError, match="not tree_family"):
+        TreeFamilyNCA3D(13, 16, 15, 0.5, 0, 4, active_blocks=4)

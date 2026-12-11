@@ -388,7 +388,8 @@ def train(config: dict) -> Path:
         model = NeuralCA3D(
             layout.channels, int(config.get("model_width", 32)), genome_size,
             float(config.get("fire_rate", 0.5)), context_channels,
-            hidden_layers=config.get("hidden_layers"), **(architecture if tree_conditioned else {}),
+            hidden_layers=config.get("hidden_layers"),
+            **(architecture if tree_conditioned else {"active_blocks": architecture["active_blocks"]}),
         ).to(device)
     config["hidden_layers"] = list(model.hidden_layers)
     config["model_width"] = model.hidden_layers[0]
