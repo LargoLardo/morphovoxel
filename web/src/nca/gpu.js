@@ -50,13 +50,14 @@ export async function requestGpu(gpu = globalThis.navigator?.gpu) {
   }
 }
 
-export function shaderSource({ n, channels, volume, threshold, perceived, layers }, offsets) {
+export function shaderSource({ n, channels, volume, threshold, perceived, layers, steer, geneScale }, offsets) {
   const network = layers.map((layer, l) => {
     const last = l === layers.length - 1;
     const input = l === 0 ? 'features' : `h${l - 1}`;
     // The first layer's genome inputs are folded into its bias (World.setGenome).
     const span = l === 0 ? perceived : layer.in;
-    const value = layer.relu ? 'max(sum, 0.0)' : 'sum';
+    const scaled = l === 0 && geneScale ? ` * weights[${offsets.scale}u + o]` : '';
+    const value = layer.relu ? `max(sum${scaled}, 0.0)` : `sum${scaled}`;
     return `
   ${last ? '' : `var h${l}: array<f32, ${layer.out}>;`}
   for (var o = 0u; o < ${layer.out}u; o++) {
@@ -122,6 +123,8 @@ fn update(@builtin(global_invocation_id) id: vec3u) {
   let sy = u32(N);
   let sz = u32(N * N);
   var features: array<f32, ${perceived}>;
+  let turn_c = weights[${offsets.turn}u];
+  let turn_s = weights[${offsets.turn + 1}u];
   for (var c = 0u; c < C; c++) {
     let o = c * V + v;
     let s = state[o];
@@ -133,8 +136,10 @@ fn update(@builtin(global_invocation_id) id: vec3u) {
     if (z > 0) { zm = state[o - sz]; }
     if (z < N - 1) { zp = state[o + sz]; }
     features[c * 5u] = s;
-    features[c * 5u + 1u] = (xp - xm) * 0.5;
-    features[c * 5u + 2u] = (yp - ym) * 0.5;
+    let gx = (xp - xm) * 0.5;
+    let gy = (yp - ym) * 0.5;
+    features[c * 5u + 1u] = ${steer ? 'turn_c * gx + turn_s * gy' : 'gx'};
+    features[c * 5u + 2u] = ${steer ? 'turn_c * gy - turn_s * gx' : 'gy'};
     features[c * 5u + 3u] = (zp - zm) * 0.5;
     features[c * 5u + 4u] = xm + xp + ym + yp + zm + zp - 6.0 * s;
   }
@@ -155,6 +160,8 @@ fn settle(@builtin(global_invocation_id) id: vec3u) {
 `;
 }
 
+// Every layer's weights and biases, then the genome-dependent first-layer scale and
+// the (cos, sin) of the turn, which World.setGenome and setOrientation change.
 export function packWeights(layers) {
   const offsets = [];
   let size = 0;
@@ -162,7 +169,9 @@ export function packWeights(layers) {
     offsets.push({ weight: size, bias: size + layer.weight.length });
     size += layer.weight.length + layer.bias.length;
   }
-  const packed = new Float32Array(size);
+  offsets.scale = size;
+  offsets.turn = size + layers[0].out;
+  const packed = new Float32Array(offsets.turn + 2);
   layers.forEach((layer, l) => {
     packed.set(layer.weight, offsets[l].weight);
     packed.set(layer.bias, offsets[l].bias);
@@ -172,7 +181,8 @@ export function packWeights(layers) {
 
 // Pipelines depend only on the world and network shape, so worlds share them.
 function kernel(context, world, offsets) {
-  const key = JSON.stringify([world.n, world.channels, world.threshold, world.layers.map((l) => [l.in, l.out, l.relu])]);
+  const key = JSON.stringify([world.n, world.channels, world.threshold, world.steer, Boolean(world.geneScale),
+    world.layers.map((l) => [l.in, l.out, l.relu])]);
   if (!context.kernels.has(key)) {
     const { device } = context;
     const compute = GPUShaderStage.COMPUTE;
@@ -227,6 +237,8 @@ export class GpuWorld extends World {
     device.pushErrorScope('validation');
     const { packed, offsets } = packWeights(this.layers);
     this.biasOffset = offsets[0].bias;
+    this.frameOffset = offsets.scale;
+    this.frame = new Float32Array(this.firstScale.length + 2);
     const usage = GPUBufferUsage;
     const buffer = (size, flags) => device.createBuffer({ size, usage: flags });
     const stateBytes = this.state.byteLength;
@@ -272,6 +284,7 @@ export class GpuWorld extends World {
 
   reseed(seed) { if (this.busy) throw new Error('wait for idle() before reseeding'); super.reseed(seed); }
   setGenome(vector) { if (this.busy) throw new Error('wait for idle() before changing genes'); super.setGenome(vector); this.biasDirty = true; }
+  setOrientation(radians) { if (this.busy) throw new Error('wait for idle() before turning'); super.setOrientation(radians); this.biasDirty = true; }
   plant() { this.edit(); super.plant(); }
   adopt(other) { this.edit(); super.adopt(other); this.biasDirty = true; }
   cut(z, y, x, radius) { this.edit(); return super.cut(z, y, x, radius); }
@@ -320,7 +333,13 @@ export class GpuWorld extends World {
     const { queue } = device;
     const { buffers, words, masks, volume } = this;
     if (this.stateDirty) queue.writeBuffer(buffers.state, 0, this.state);
-    if (this.biasDirty) queue.writeBuffer(buffers.weights, this.biasOffset * 4, this.firstBias);
+    if (this.biasDirty) {
+      queue.writeBuffer(buffers.weights, this.biasOffset * 4, this.firstBias);
+      this.frame.set(this.firstScale);
+      this.frame[this.firstScale.length] = this.cosine;
+      this.frame[this.firstScale.length + 1] = this.sine;
+      queue.writeBuffer(buffers.weights, this.frameOffset * 4, this.frame);
+    }
     this.stateDirty = false;
     this.biasDirty = false;
 

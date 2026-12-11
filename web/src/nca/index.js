@@ -12,7 +12,7 @@ export const gpuContextPromise = () => (gpuContext ??= requestGpu());
 // Compare a few GPU steps with the CPU on a busy random state, once per model shape.
 // This catches drivers that compile the shader but compute something else.
 async function agrees(context, manifest, model) {
-  const key = JSON.stringify(model.layers.map((layer) => [layer.in, layer.out]));
+  const key = JSON.stringify([Boolean(model.steer), Boolean(model.gene_scale), model.layers.map((layer) => [layer.in, layer.out])]);
   if (!context.checks.has(key)) {
     context.checks.set(key, (async () => {
       const cpu = new World(manifest, model, { seed: 11 });
@@ -21,6 +21,8 @@ async function agrees(context, manifest, model) {
         const vector = genomeVector(manifest, manifest.genome.families[0], {}, 42);
         cpu.setGenome(vector);
         gpu.setGenome(vector);
+        cpu.setOrientation(0.7); // an angle off the grid, so steering is checked too
+        gpu.setOrientation(0.7);
         let s = 12345;
         const noise = () => ((s = Math.imul(s ^ (s >>> 15), 0x2c1b3c6d) + 0x6d2b79f5 >>> 0) / 2 ** 32);
         const { n, volume } = cpu;

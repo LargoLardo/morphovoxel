@@ -39,9 +39,16 @@ def _losses(state, target, material, layout, weights):
     return total + penalty.value() + pair
 
 
-@pytest.mark.parametrize("preset", PRESETS, ids=[path.stem for path in PRESETS])
+# Opt-in terms no preset uses yet, on top of the newest preset's weights.
+OPT_IN = {"cldice": 1.0}
+
+
+@pytest.mark.parametrize("preset", [*PRESETS, "opt_in"], ids=[*(path.stem for path in PRESETS), "opt_in"])
 def test_each_presets_losses_compile_and_match_eager_on_metal(preset, monkeypatch):
-    weights = load_config(preset)["loss_weights"]
+    if preset == "opt_in":
+        weights = {**load_config(ROOT / "configs/tree_family_v3.yaml")["loss_weights"], **OPT_IN}
+    else:
+        weights = load_config(preset)["loss_weights"]
     layout = StateLayout(materials=4, hidden=8)
     state, target, material = _batch(layout)
     results = []

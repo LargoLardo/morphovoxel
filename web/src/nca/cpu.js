@@ -5,6 +5,12 @@
 // genome appended to every voxel, a small per-voxel network, a random update mask
 // and the living mask. tests/test_web.py checks it against PyTorch.
 //
+// Two optional parts of that model are supported too. A steered model (`steer`) reads
+// each channel's x/y gradients in the frame its style angle turns the tree to; here
+// that angle also gets the world's orientation. For a quarter turn the rule is then
+// exactly the turned rule (given turned update masks too; see tests/test_web.py). A gene-scaled model
+// (`gene_scale`) multiplies its first layer's pre-activation by 1 + gene_scale(genome).
+//
 // The WebGPU backend in gpu.js extends this class: it keeps this copy of the state
 // in sync and reuses everything except the step itself.
 
@@ -57,6 +63,16 @@ export class World {
     this.features = new Float32Array(this.perceived);
     this.activations = this.layers.map((layer) => new Float32Array(layer.out));
     this.firstBias = new Float32Array(this.layers[0].out);
+    this.steer = Boolean(model.steer);
+    this.geneScale = model.gene_scale
+      ? { weight: decode(model.gene_scale.weight), bias: decode(model.gene_scale.bias) }
+      : null;
+    if (this.geneScale && !this.layers[0].relu) throw new Error('gene_scale needs a hidden layer');
+    this.firstScale = new Float32Array(this.layers[0].out).fill(1);
+    this.styleAngle = 0;
+    this.orientation = 0;
+    this.cosine = 1;
+    this.sine = 0;
     this.steps = 0;
     this.busy = false;
     this.reseed(seed);
@@ -83,7 +99,8 @@ export class World {
     return out;
   }
 
-  // The genome is constant across voxels, so fold it into the first layer's bias.
+  // The genome is constant across voxels, so fold it into the first layer's bias
+  // (and its scale, for gene-scaled models).
   setGenome(vector) {
     const { weight, bias, in: width, out } = this.layers[0];
     if (vector.length !== width - this.perceived) throw new Error('genome has the wrong size');
@@ -92,6 +109,32 @@ export class World {
       for (let i = 0; i < vector.length; i++) sum += weight[o * width + this.perceived + i] * vector[i];
       this.firstBias[o] = sum;
     }
+    if (this.geneScale) {
+      const { weight: scaleWeight, bias: scaleBias } = this.geneScale;
+      for (let o = 0; o < out; o++) {
+        let sum = 1 + scaleBias[o];
+        for (let i = 0; i < vector.length; i++) sum += scaleWeight[o * vector.length + i] * vector[i];
+        this.firstScale[o] = sum;
+      }
+    }
+    // The genome ends with the style's (sin, cos); a zero pair means no turn, as in PyTorch.
+    const sine = vector[vector.length - 2];
+    const cosine = vector[vector.length - 1];
+    this.styleAngle = Math.hypot(sine, cosine) > 1e-6 ? Math.atan2(sine, cosine) : 0;
+    this.turn();
+  }
+
+  // Which way the tree faces, in radians about the trunk (+x towards +y). Only steered
+  // models can turn; the genome the network sees stays the same.
+  setOrientation(radians) {
+    this.orientation = this.steer ? radians : 0;
+    this.turn();
+  }
+
+  turn() {
+    const angle = this.styleAngle + this.orientation;
+    this.cosine = Math.cos(angle);
+    this.sine = Math.sin(angle);
   }
 
   // One centred cell with every material channel set, as in morphovoxel/seeding.py.
@@ -114,6 +157,10 @@ export class World {
   adopt(other) {
     this.state.set(other.state);
     this.firstBias.set(other.firstBias);
+    this.firstScale.set(other.firstScale);
+    this.styleAngle = other.styleAngle;
+    this.orientation = other.orientation;
+    this.turn();
     this.randomState = other.randomState;
     this.steps = other.steps;
   }
@@ -161,8 +208,10 @@ export class World {
       const zp = z < n - 1 ? state[o + sz] : 0;
       const f = c * 5;
       features[f] = s;
-      features[f + 1] = (xp - xm) / 2;
-      features[f + 2] = (yp - ym) / 2;
+      const gx = (xp - xm) / 2;
+      const gy = (yp - ym) / 2;
+      features[f + 1] = this.steer ? this.cosine * gx + this.sine * gy : gx;
+      features[f + 2] = this.steer ? this.cosine * gy - this.sine * gx : gy;
       features[f + 3] = (zp - zm) / 2;
       features[f + 4] = xm + xp + ym + yp + zm + zp - 6 * s;
     }
@@ -187,6 +236,7 @@ export class World {
           let sum = l === 0 ? this.firstBias[o] : bias[o];
           const row = o * width;
           for (let i = 0; i < span; i++) sum += weight[row + i] * input[i];
+          if (l === 0 && this.geneScale) sum *= this.firstScale[o];
           output[o] = relu && sum < 0 ? 0 : sum;
         }
         input = output;

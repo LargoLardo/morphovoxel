@@ -87,6 +87,44 @@ def _soft_overlap(
     return torch.where(present, 1 - dice, empty_loss).mean(), torch.where(present, 1 - iou, empty_loss).mean()
 
 
+def _soft_erode(values: torch.Tensor) -> torch.Tensor:
+    # Minimum over the 6-neighbour cross; borders do not erode (padding is -inf).
+    return -torch.stack([F.max_pool3d(-values, kernel, 1, padding) for kernel, padding in (
+        ((3, 1, 1), (1, 0, 0)), ((1, 3, 1), (0, 1, 0)), ((1, 1, 3), (0, 0, 1)))]).amax(0)
+
+
+def soft_skeleton(values: torch.Tensor, iterations: int) -> torch.Tensor:
+    """Differentiable centreline of [B, D, H, W] values in [0, 1] (clDice, Shit et al. 2021).
+
+    Each round erodes once and keeps what an opening (erode, then dilate) removes:
+    the ridge at that depth. ``iterations`` should reach the thickest part's radius.
+    """
+    current = values[:, None]
+    opened = lambda x: F.max_pool3d(_soft_erode(x), 3, 1, 1)
+    skeleton = F.relu(current - opened(current))
+    for _ in range(iterations):
+        current = _soft_erode(current)
+        ridge = F.relu(current - opened(current))
+        skeleton = skeleton + F.relu(ridge - skeleton * ridge)
+    return skeleton[:, 0]
+
+
+def _cldice(prediction: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+    """1 - clDice: how much of each shape's centreline lies inside the other.
+
+    Soft Dice weighs every voxel alike, so a one-voxel branch costs a few voxels'
+    worth; here it costs its share of the target's centreline, which is far larger.
+    Erosion depth grows with the grid (3 rounds at 16^3, 6 at 32^3).
+    """
+    iterations = max(3, round(3 * target.shape[-1] / 16))
+    epsilon = 1.0
+    predicted_skeleton = soft_skeleton(prediction, iterations).flatten(1)
+    target_skeleton = soft_skeleton(target, iterations).flatten(1)
+    precision = ((predicted_skeleton * target.flatten(1)).sum(1) + epsilon) / (predicted_skeleton.sum(1) + epsilon)
+    sensitivity = ((target_skeleton * prediction.flatten(1)).sum(1) + epsilon) / (target_skeleton.sum(1) + epsilon)
+    return (1 - 2 * precision * sensitivity / (precision + sensitivity)).mean()
+
+
 def _distance_field(target: torch.Tensor) -> torch.Tensor:
     """Normalized Chebyshev distance to a target, using only torch pooling."""
     spatial = target.ndim - 1
@@ -249,6 +287,9 @@ def _morphology_loss(
         # which makes overgrowth as visible as a missing branch.
         target_mass = target.flatten(1).sum(1).clamp_min(1)
         components["relative_volume"] = ((prediction.flatten(1).sum(1) - target_mass) / target_mass).square().mean()
+    if weights.get("cldice", 0.0):
+        # Thin branches: losing one costs its share of the centreline, not of the volume.
+        components["cldice"] = _cldice(prediction, target)
     # Ignore background in a fixed-shape loss instead of gathering occupied
     # voxels, which requires nonzero() and a GPU-to-CPU synchronization.
     components["material"] = F.cross_entropy(
@@ -257,7 +298,7 @@ def _morphology_loss(
     components.update(_shape_components(prediction, state[:, layout.material_slice], targets))
     structural = {
         "soft_dice", "soft_iou", "distance", "height", "width", "volume", "relative_volume", "centroid",
-        "trunk_dice", "branch_dice", "leaf_dice", "branch_distribution",
+        "trunk_dice", "branch_dice", "leaf_dice", "branch_distribution", "cldice",
     }
     total = sum(weights.get(name, 0.0 if name in structural else 1.0) * value for name, value in components.items())
     return total, components

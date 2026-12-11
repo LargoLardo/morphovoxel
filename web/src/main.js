@@ -48,6 +48,7 @@ const app = {
   family: 'weeping',
   genes: {},
   style: 42,
+  facing: 0, // degrees about the trunk; only steered models can turn
   seed: randomSeed(),
   speed: 'normal',
   playing: true,
@@ -184,6 +185,8 @@ function readHash() {
   }
   const style = Number.parseInt(params.get('style'), 10);
   if (Number.isInteger(style) && style >= 0 && style < 2 ** 31) app.style = style;
+  const facing = Number.parseInt(params.get('facing'), 10);
+  if (Number.isInteger(facing)) app.facing = ((facing % 360) + 360) % 360;
   const seed = Number.parseInt(params.get('seed'), 10);
   if (Number.isInteger(seed) && seed >= 0 && seed < 2 ** 32) app.seed = seed;
   const step = Number.parseInt(params.get('step'), 10);
@@ -201,6 +204,7 @@ function writeHash() {
     if (value !== gene.default) params.set(gene.name, value.toFixed(2));
   }
   params.set('style', app.style);
+  if (app.facing) params.set('facing', app.facing);
   params.set('seed', app.seed);
   history.replaceState(null, '', `#${params}`);
 }
@@ -208,6 +212,12 @@ function writeHash() {
 // ---------------------------------------------------------------- simulation
 
 const vector = () => genomeVector(app.manifest, app.family, app.genes, app.style);
+
+// The genes and which way the tree faces, which every regrow and remodel applies.
+function configure(world) {
+  world.setGenome(vector());
+  world.setOrientation((app.facing * Math.PI) / 180);
+}
 
 function worldFor(family) {
   app.worlds[family] ??= createWorld(app.manifest, app.manifest.models[family], { seed: app.seed, backend: app.backend })
@@ -250,7 +260,7 @@ async function plant({ newSeed = false } = {}) {
   if (newSeed) app.seed = randomSeed();
   await edit((world) => {
     world.reseed(app.seed);
-    world.setGenome(vector());
+    configure(world);
     world.plant();
   });
   $('growth-seed').value = app.seed;
@@ -262,7 +272,7 @@ async function plant({ newSeed = false } = {}) {
 
 async function applyGenes() {
   if (app.geneMode === 'remodel' && app.world.steps > 0 && app.phase !== 'died') {
-    await edit((world) => world.setGenome(vector()));
+    await edit(configure);
     setPhase('remodeling');
     setPlaying(true);
   } else {
@@ -783,15 +793,24 @@ function buildGenes() {
     showGene(gene);
   }
   $('style').value = app.style;
+  showFacing();
 }
 
 function showAllGenes() {
   trainedGenes().forEach(showGene);
   $('style').value = app.style;
+  showFacing();
+}
+
+function showFacing() {
+  $('facing').value = app.facing;
+  $('facing-value').textContent = `${app.facing}°`;
+  $('facing').setAttribute('aria-valuetext', `${app.facing} degrees`);
 }
 
 function describeModel() {
   const model = app.manifest.models[app.family];
+  $('facing-field').hidden = !model.steer;
   const weights = model.layers.reduce((sum, layer) => sum + layer.in * layer.out + layer.out, 0);
   const shape = [model.layers[0].in, ...model.layers.map((layer) => layer.out)].join(' → ');
   const bench = model.benchmark;
@@ -890,9 +909,15 @@ function bindControls() {
   $('reset-genes').addEventListener('click', () => {
     app.genes = {};
     app.style = app.manifest.genome.default_style_seed;
+    app.facing = 0;
     showAllGenes();
     applyGenes();
   });
+  $('facing').addEventListener('input', () => {
+    app.facing = Number($('facing').value);
+    showFacing();
+  });
+  $('facing').addEventListener('change', applyGenes);
   $('shuffle-style').addEventListener('click', () => {
     app.style = randomSeed();
     $('style').value = app.style;
@@ -1035,6 +1060,7 @@ async function main() {
     // A pasted link in an open tab only changes the hash: load the tree it describes.
     app.genes = {};
     app.style = app.manifest.genome.default_style_seed;
+    app.facing = 0;
     app.startAt = 0;
     readHash();
     document.querySelector(`input[name="family"][value="${app.family}"]`).checked = true;

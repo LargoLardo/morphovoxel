@@ -78,7 +78,7 @@ def train(run: Path, config: dict, configs: Path) -> None:
     latest = run / "checkpoints/latest.pt"
     if latest.is_file():
         step = int(torch.load(latest, map_location="cpu", weights_only=False)["step"])
-        config.pop("initialize_from_checkpoint")
+        config.pop("initialize_from_checkpoint", None)
         config.update(resume=str(latest.relative_to(ROOT)), iterations=config["iterations"] - step)
         print(f"ABLATION resume {run.name} from step {step}", flush=True)
     elif run.exists():

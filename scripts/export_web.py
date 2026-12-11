@@ -29,7 +29,9 @@ DEFAULT_MODELS = {
     "broad_canopy": "runs/ABL_broad_canopy_pair_on_s1",
     "branching": "runs/ABL_branching_pair_on_s0",
 }
-FORMAT_VERSION = 1
+# 2: models may carry `steer` (style-steered perception, which the app's orientation
+# turns) and `gene_scale` (the first layer's genome-dependent scale).
+FORMAT_VERSION = 2
 
 
 def _b64(tensor: torch.Tensor) -> str:
@@ -69,6 +71,14 @@ def model_layers(model: NeuralCA3D) -> list[dict]:
     } for index, layer in enumerate(convs)]
 
 
+def model_extras(model: NeuralCA3D) -> dict:
+    """Steering and the first layer's gene scale (weight rows [out][genome]), when the model has them."""
+    extras = {"steer": bool(model.steer_style)}
+    if model.gene_modulation:
+        extras["gene_scale"] = {"weight": _b64(model.gene_scale.weight), "bias": _b64(model.gene_scale.bias)}
+    return extras
+
+
 def export_model(run: Path, family: str) -> dict:
     # Export the checkpoint the benchmark scored, so the published numbers describe these weights.
     report = _report(run)
@@ -79,8 +89,8 @@ def export_model(run: Path, family: str) -> dict:
     model = session.model
     if not isinstance(model, NeuralCA3D) or model.context_channels:
         raise ValueError(f"{run.name}: the web app runs single-family gene models without environment context")
-    if model.gene_modulation or model.steer_style or model.state_clamp is not None:
-        raise ValueError(f"{run.name}: the web app does not run gene_modulation, steer_style or state_clamp models yet")
+    if model.state_clamp is not None:
+        raise ValueError(f"{run.name}: the web app does not run state_clamp models yet")
     if session.active_tree_genome is None or session.active_tree_genome.family != family:
         raise ValueError(f"{run.name} is not a {family} model")
     trained = [spec.name for spec in TREE_GENE_SPECS
@@ -93,6 +103,7 @@ def export_model(run: Path, family: str) -> dict:
         "fire_rate": model.fire_rate,
         "trained_genes": trained,
         "layers": model_layers(model),
+        **model_extras(model),
         "benchmark": _benchmark(report) if report else None,
     }
 

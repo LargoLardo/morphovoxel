@@ -90,6 +90,17 @@
             </div>
           </div>
           <div class="genes" id="genes-main"></div>
+          <div class="field" id="facing-field" hidden>
+            <div class="field-row">
+              <span class="label-row">
+                <label for="facing">Facing</label>
+                <button type="button" class="help" aria-label="About facing" aria-describedby="tip-facing" aria-controls="tip-facing" aria-expanded="false">?</button>
+                <span class="tip-text" role="tooltip" id="tip-facing">Turns the tree about its trunk. Every cell reads directions relative to the way the tree faces, so the same network grows the tree facing any way. Small details still vary from turn to turn, because cells update in a random order and a grid of cubes is not quite the same from every angle.</span>
+              </span>
+              <output for="facing" id="facing-value"></output>
+            </div>
+            <input type="range" id="facing" min="0" max="355" step="5">
+          </div>
           <details class="more">
             <summary>More genes</summary>
             <div class="genes" id="genes-more"></div>

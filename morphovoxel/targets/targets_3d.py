@@ -9,11 +9,13 @@ import numpy as np
 from ..environment import ENVIRONMENT_CHANNELS, EnvironmentSpec, make_environment_context
 from ..genomes import TreeGenome
 
-TREE_TARGET_VERSION = 6
+TREE_TARGET_VERSION = 7
 # Earlier versions share the model layout, but their pooled targets and
 # validation scores must be rebuilt when training resumes. Version 6 reshaped
 # the conifer into a closed cone of whorls; the other families are unchanged.
-TREE_TARGET_COMPATIBLE_VERSIONS = (3, 4, 5, TREE_TARGET_VERSION)
+# Version 7 scales radii with grids above 16^3 (size / 16), so larger grids keep
+# the same proportions; targets up to 16^3 are unchanged.
+TREE_TARGET_COMPATIBLE_VERSIONS = (3, 4, 5, 6, TREE_TARGET_VERSION)
 
 
 @lru_cache(maxsize=16)
@@ -92,13 +94,14 @@ def _conifer_crown(
     fullness: float,
     sturdiness: float,
     shift: np.ndarray,
+    scale: float = 1.0,
 ) -> np.ndarray:
     """Needles of a conifer: stacked whorl skirts narrowing to a closed spire.
 
     ``reach`` is the widest skirt's radius, ``fullness`` (0 to 1) thickens the
     skirts until they merge, ``sturdiness`` (trunk thickness above its minimum)
-    deepens them a little as it does other families' foliage, and ``shift``
-    offsets the crown sideways.
+    deepens them a little as it does other families' foliage, ``shift``
+    offsets the crown sideways, and ``scale`` (size / 16) scales thicknesses.
     """
     zz, yy, xx = _ball_coordinates(shape)
     leaves = np.zeros(shape, dtype=bool)
@@ -108,14 +111,14 @@ def _conifer_crown(
     slope = 0.3 - 0.5 * genome.value("branch_inclination")
     # Neighbouring columns of a skirt differ in height by up to |slope|; at least
     # 1 + |slope| thick, they always share a layer, so each skirt is face-connected.
-    thickness = 1 + abs(slope) + 1.2 * fullness + 0.3 * sturdiness
+    thickness = max(1 + abs(slope), (1 + abs(slope) + 1.2 * fullness + 0.3 * sturdiness) * scale)
     crown_base, crown_top = 0.28, 0.82
     for index in range(whorls):
         level = index / max(1, whorls - 1)
         fraction = crown_base + (crown_top - crown_base) * level
         on_trunk = center + (top - center) * fraction
         middle = on_trunk + shift * (1 - 0.5 * level)
-        radius = 0.9 + (reach - 0.9) * (1 - fraction) / (1 - crown_base)
+        radius = 0.9 * scale + (reach - 0.9 * scale) * (1 - fraction) / (1 - crown_base)
         distance = np.sqrt((yy - middle[1]) ** 2 + (xx - middle[2]) ** 2)
         # A slightly irregular, style-dependent outline instead of a perfect disc.
         angle = np.arctan2(yy - middle[1], xx - middle[2])
@@ -128,12 +131,12 @@ def _conifer_crown(
         # An offset crown still hangs from the trunk.
         _centerline(leaves, on_trunk, middle)
     # The spire: a tapering cone from the top whorl to just above the leader.
-    tip = top + np.array((-0.6, 0.0, 0.0))
+    tip = top + np.array((-0.6 * scale, 0.0, 0.0))
     tip[0] = max(tip[0], 0.0)
     start = center + (top - center) * crown_top + shift * 0.5
     steps = max(4, int(np.linalg.norm(tip - start) * 3))
     for fraction in np.linspace(0, 1, steps):
-        _ball(leaves, *(start + (tip - start) * fraction), (1.2 + 0.5 * fullness) * (1 - fraction) + 0.5 * fraction)
+        _ball(leaves, *(start + (tip - start) * fraction), ((1.2 + 0.5 * fullness) * (1 - fraction) + 0.5 * fraction) * scale)
     _centerline(leaves, start, tip)
     return leaves
 
@@ -153,6 +156,12 @@ def make_tree_target(
     if size < 12:
         raise ValueError("continuous tree targets require size >= 12")
     environment = environment or EnvironmentSpec()
+    # Lengths are fractions of the grid; radii (and their floors) and the base's
+    # height above the floor are in voxels at 16^3 and scale with the grid too, so
+    # a 32^3 tree is the 16^3 tree in finer detail rather than one with branches
+    # half as thick. Smaller grids keep the 16^3 values, since radii under half a
+    # voxel would no longer rasterize; targets up to 16^3 are unchanged.
+    scale = max(1.0, size / 16)
     # Style variation is a smooth function of the same phase encoded in the
     # model's two style inputs. An unrelated PRNG stream would ask the NCA to
     # infer information that is not present in its genome vector.
@@ -161,7 +170,7 @@ def make_tree_target(
     branches = np.zeros_like(trunk)
     leaves = np.zeros_like(trunk)
     roots = np.zeros_like(trunk)
-    base_seed = (size - 3, size // 2, size // 2)
+    base_seed = (size - round(3 * scale), size // 2, size // 2)
     center = np.asarray(base_seed, dtype=np.float64)
 
     resource_scale = 0.72 + 0.14 * environment.water_level + 0.14 * environment.energy
@@ -187,7 +196,7 @@ def make_tree_target(
     taper = 0.55
     for fraction in np.linspace(0, 1, max(4, int(height * 2))):
         point = center + (top - center) * fraction
-        _ball(trunk, *point, max(0.55, thickness * (1 - taper * fraction * 0.72)))
+        _ball(trunk, *point, max(0.55, thickness * (1 - taper * fraction * 0.72)) * scale)
     _centerline(trunk, center, top)
 
     density = _normalized(genome, "branch_density")
@@ -209,6 +218,7 @@ def make_tree_target(
             fullness=_normalized(genome, "canopy_spread") * (0.75 + 0.25 * allocation),
             sturdiness=thickness - 0.55,
             shift=np.array((0.0, math.sin(family_angle), math.cos(family_angle))) * asymmetry * size * 0.08,
+            scale=scale,
         )
         branch_count = 0
     for index in range(branch_count):
@@ -238,12 +248,12 @@ def make_tree_target(
         # Give asymmetry a direct signed spatial meaning instead of relying on
         # subtle branch-length weighting that vanished after voxelization.
         end += np.array((0.0, math.sin(family_angle), math.cos(family_angle))) * asymmetry * size * 0.08
-        _segment(branches, tuple(start), tuple(end), max(0.5, thickness * 0.55), connected=True)
+        _segment(branches, tuple(start), tuple(end), max(0.5, thickness * 0.55) * scale, connected=True)
         if genome.family == "weeping":
             droop = end + np.array((length * (0.6 + 0.35 * _normalized(genome, "branch_inclination")), 0, 0))
-            _segment(branches, tuple(end), tuple(droop), 0.5, connected=True)
+            _segment(branches, tuple(end), tuple(droop), 0.5 * scale, connected=True)
             end = droop
-        leaf_radius = max(0.75, thickness * 0.6 + spread * (0.45 + 0.35 * allocation))
+        leaf_radius = max(0.75, thickness * 0.6 + spread * (0.45 + 0.35 * allocation)) * scale
         _ball(leaves, *end, leaf_radius)
 
     root_count = 3 + round((1 - allocation) * 5)
@@ -255,8 +265,8 @@ def make_tree_target(
     ))
     for index in range(root_count):
         angle = family_angle + index * 2 * np.pi / root_count
-        end = center + np.array((min(1.0, size - 1 - center[0]), math.sin(angle) * root_length, math.cos(angle) * root_length)) + water_bias
-        _segment(roots, tuple(center), tuple(end), max(0.5, thickness * 0.48), connected=True)
+        end = center + np.array((min(scale, size - 1 - center[0]), math.sin(angle) * root_length, math.cos(angle) * root_length)) + water_bias
+        _segment(roots, tuple(center), tuple(end), max(0.5, thickness * 0.48) * scale, connected=True)
 
     occupancy = trunk | branches | leaves | roots
     context = make_environment_context(environment, size)

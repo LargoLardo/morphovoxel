@@ -40,7 +40,60 @@ deeper network also starts at the specialist.
 
 ## Results
 
-RESULTS_PLACEHOLDER
+| Arm | Weights | Minutes | Gene response | Mean IoU | Worst IoU | Base IoU (style 42) | Max state |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `current` | 6,029 | 14.2 | 0.335 | 0.499 | 0.018 | 0.938 | 8.2 |
+| `modulated` | 7,053 | 15.5 | 0.360 | 0.562 | 0.230 | 0.971 | 11.9 |
+| `deeper` | 10,189 | 20.3 | 0.356 | 0.560 | 0.258 | 0.990 | 8.4 |
+| `steered` | 6,029 | 16.1 | 0.468 | 0.589 | 0.307 | 0.916 | 7.5 |
+| **`steered_modulated`** | 7,053 | 17.6 | 0.450 | **0.641** | **0.409** | **0.990** | 13.9 |
+| `v2` | 6,029 | 17.9 | 0.262 | 0.394 | 0.179 | 0.539 | 4.6 |
+| `combined` | 7,053 | 26.3 | 0.354 | 0.507 | 0.072 | 0.715 | 4.0 |
+| `steered_clip5` | 6,029 | 20.2 | 0.429 | 0.612 | 0.346 | 0.960 | 7.8 |
+| `steered_clip20` | 6,029 | 20.1 | 0.436 | 0.622 | 0.367 | 0.909 | 7.2 |
+| `steered_pair3` | 6,029 | 19.7 | **0.483** | 0.579 | 0.201 | 0.975 | 8.8 |
+| `steered_modulated_clamp` | 7,053 | 23.1 | 0.375 | 0.607 | 0.192 | 0.968 | 4.0 |
+| `steered_modulated_fresh` | 7,053 | 18.0 | 0.400 | 0.515 | 0.061 | 0.742 | 13.7 |
+
+No arm left a dead case. Differences from `current`, paired over benchmark cases
+(95% intervals):
+
+| Arm | Gene response | Shape IoU |
+| --- | ---: | ---: |
+| `modulated` | +0.025 [-0.001, +0.053] | +0.062 [+0.049, +0.077] |
+| `deeper` | +0.021 [+0.002, +0.042] | +0.060 [+0.050, +0.071] |
+| `steered` | +0.133 [+0.094, +0.176] | +0.088 [+0.073, +0.104] |
+| `steered_modulated` | +0.115 [+0.073, +0.161] | +0.141 [+0.125, +0.158] |
+| `v2` | -0.073 [-0.107, -0.039] | -0.110 [-0.129, -0.090] |
+| `combined` | +0.019 [-0.016, +0.056] | +0.006 [-0.017, +0.029] |
+| `steered_clip5` | +0.094 [+0.052, +0.141] | +0.112 [+0.097, +0.127] |
+| `steered_clip20` | +0.101 [+0.064, +0.142] | +0.121 [+0.105, +0.138] |
+| `steered_pair3` | +0.148 [+0.120, +0.178] | +0.080 [+0.065, +0.094] |
+| `steered_modulated_clamp` | +0.040 [-0.000, +0.085] | +0.108 [+0.094, +0.121] |
+| `steered_modulated_fresh` | +0.065 [+0.032, +0.101] | +0.013 [-0.005, +0.031] |
+
+`runs/ARCHITECTURE/summary.md` also has the response per gene.
+
+- **Steering is the largest single gain**: gene response +0.133 and shape IoU +0.088
+  at no extra weights. The asymmetry gene shows why: it pushes the crown sideways in
+  a style-dependent direction, and its response rises from 0.09 to 0.53 once cells
+  read in the tree's frame.
+- **FiLM and the deeper layer** each add about +0.06 IoU on their own. On top of
+  steering, FiLM adds IoU (+0.141 against +0.088) and lifts the worst tree from .307
+  to .409; its gene response is within noise of steering alone.
+- **`steered_modulated` is the best overall** and is what `configs/tree_family_v3.yaml`
+  trains: the highest mean and worst IoU, base tree at .990. It does not bound the
+  state (max 13.9 over 1,024 steps).
+- **v2's regression comes mostly from `fresh_fraction`.** Adding only that change
+  (0.25 to 0.0625) to `steered_modulated` drops the base tree from .990 to .742 and
+  mean IoU from .641 to .515. The likely cause is that the model then practises
+  growing from a single cell a quarter as often, and every benchmark growth starts
+  from one. The other five v2 changes have not been tested one at a time.
+- **The clamp** keeps every channel within +-4 but costs mean IoU (.641 to .607) and
+  gene response (.450 to .375).
+- **Gradient clip 5 or 20, and pair weight 3**, trade measures against each other
+  within about the noise of `steered`. Pair weight 3 has the highest gene response
+  (.483) but a weaker worst tree (.201).
 
 ## Notes on steering for later work
 
@@ -48,11 +101,20 @@ RESULTS_PLACEHOLDER
 angle from its genome at every step, so it grows whatever orientation the genome
 asks for, during training, in the dashboard and in the benchmark. Today the angle
 comes from the style seed (phase = seed x 1.618e-6), which also sets the style's
-small per-branch quirks, so there is no separate "rotate" control: one would need an
-orientation input kept apart from the style's quirks. Changing the style of a grown
-tree would make its cells read in a new frame and remodel; that has not been tested.
-The web app cannot run steered models yet (the export refuses them); it needs the
-same rotation of x/y gradients in `web/src/nca/cpu.js` and the WGSL kernel.
+small per-branch quirks. The web app now separates the two: its Facing slider adds
+an angle to the steering frame only, and the network's genome input stays the
+style's. At 0 degrees it is the trained model. For a quarter turn the update rule
+is exactly the turned rule: with the state and update masks turned too, it grows the
+turned tree to float rounding (tested in JavaScript; WGSL matches the JavaScript at
+any angle). In the app the update masks are still drawn in grid order, so a turned
+tree differs in small details, as two growth seeds do. Other angles are close, since
+a cube grid is only approximately the same from every angle.
+
+**Who sets the orientation in a game.** Whatever places the tree: a player's facing
+when planting, a world generator's random choice, or the block's stored facing. It
+is stored with the tree like any block state, and the tree never has to work it
+out. Minecraft-style worlds turn things in quarter turns, which steering handles
+exactly. Several trees in one world need the per-cell genome described below.
 
 **Limits of steering.**
 
@@ -93,11 +155,19 @@ thick and mostly one voxel wide. Soft Dice and IoU weight voxels equally, so a
 one-voxel branch costs little to lose, and one cell dropping below the alive
 threshold under stochastic updates cuts it off. Fixes, roughly in order of value:
 
-1. Scale every radius and radius floor with `size / 16`, keeping proportions at any
-   resolution. 16^3 targets, and so the benchmark, would be unchanged.
-2. Add a thin-structure term, such as a centreline (clDice-style) or skeleton-
-   recall loss, so losing a branch costs what it should; the largest-component gate
-   already measures the failure.
+1. **Done: proportional radii (target version 7).** Every radius, radius floor and
+   short voxel offset (the base's height above the floor, the spire tip, root depth)
+   now scales with `size / 16` above 16^3. Smaller grids keep the 16^3 values (radii
+   under half a voxel would not rasterize), and 16^3 targets are byte-identical, so
+   the benchmark is unchanged (a test pins their digest). Measured over 27 genomes against the 16^3
+   tree upscaled 2x, a 32^3 tree had 27% of its volume and overlapped it at IoU .13;
+   it now has 94% and IoU .59. The thinnest genome (all genes -1) reaches 61%, since
+   at 16^3 its 0.5-voxel radii rasterize to one-voxel lines, fatter than their radius.
+2. **Done, untested in training: `loss_weights.cldice`.** A soft-skeleton centreline
+   overlap (clDice). For typical trees, removing every branch costs 1.5-3x more under
+   it than under soft Dice, because branches are 15-29% of the volume but 24-63% of
+   the centreline. Erosion depth grows with the grid (3 rounds at 16^3, 6 at 32^3).
+   Off by default; it compiles for Metal training.
 3. Keep `steer_style` and `gene_modulation`; their effects do not depend on size.
 
 **Why it is slow, and what helps.** A 32^3 grid has 8x the cells, and signals cross it

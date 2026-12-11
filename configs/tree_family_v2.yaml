@@ -17,6 +17,8 @@
 # scripts/run_v2.py trains this once per tree family from that family's specialist.
 # First run (weeping, seed 0, reports/architecture.md): worse than pair_on on every
 # measure; the base tree fell to IoU .539 and fails retention. Kept for attribution.
+# Most of the loss is fresh_fraction: that change alone took steered_modulated's base
+# tree from .990 to .742. Keep 0.25 (fewer fresh seeds, less practice from one cell).
 run_name: tree_family_v2
 model_kind: tree_family
 environment_conditioning: true

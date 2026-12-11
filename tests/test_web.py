@@ -70,17 +70,26 @@ def _manifest(model: NeuralCA3D, layout: StateLayout) -> dict:
     return {
         "world": 8, "materials": layout.materials, "hidden": layout.hidden, "channels": layout.channels,
         "seed_size": 1, "living_threshold": 0.1, "genome": genome,
-        "model": {"fire_rate": model.fire_rate, "layers": export_web.model_layers(model)},
+        "model": {"fire_rate": model.fire_rate, "layers": export_web.model_layers(model), **export_web.model_extras(model)},
     }
 
 
-def _scenario(hidden_layers):
+# Network shapes and options the app must run: (hidden_layers, steer_style, gene_modulation).
+MODELS = [(None, False, False), ([24, 16], False, False), (None, True, False), ([24, 16], True, True)]
+MODEL_IDS = ["plain", "deep", "steered", "steered-scaled"]
+
+
+def _scenario(hidden_layers, steer=False, scaled=False):
     """Four PyTorch steps from a busy random state, with the update masks they used."""
     torch.manual_seed(0)
     layout = StateLayout(4, 8)
-    model = NeuralCA3D(layout.channels, 32, TreeGenome.model_size(), 0.5, hidden_layers=hidden_layers).eval()
+    model = NeuralCA3D(layout.channels, 32, TreeGenome.model_size(), 0.5, hidden_layers=hidden_layers,
+                       steer_style=steer, gene_modulation=scaled).eval()
     with torch.no_grad():
         model.update[-1].weight.normal_(std=0.2)  # untrained heads barely move the state
+        if scaled:  # starts at zero, which would leave the scale untested
+            model.gene_scale.weight.normal_(std=0.3)
+            model.gene_scale.bias.normal_(std=0.3)
     genome = TreeGenome("conifer", (0.4, -0.2, 0.9, -1.0, 0.1, 0.0, 0.3, 0.0, -0.5), style_seed=1234567)
     vector = genome.model_vector()[None]
     state = seed_state(1, 8, layout, dimensions=3)
@@ -108,9 +117,9 @@ def _assert_matches(result, vector, expected):
         np.testing.assert_allclose(np.asarray(got, dtype=np.float32), want.flatten().numpy(), atol=2e-5)
 
 
-@pytest.mark.parametrize("hidden_layers", [None, [24, 16]])
-def test_javascript_steps_match_pytorch(tmp_path, hidden_layers):
-    payload, vector, expected = _scenario(hidden_layers)
+@pytest.mark.parametrize("options", MODELS, ids=MODEL_IDS)
+def test_javascript_steps_match_pytorch(tmp_path, options):
+    payload, vector, expected = _scenario(*options)
     result = _node(tmp_path, """
 const world = new nca.World(input.manifest, input.manifest.model);
 const vector = nca.genomeVector(input.manifest, 'conifer', input.genes, input.style);
@@ -122,12 +131,12 @@ done({ vector: Array.from(vector), states });
     _assert_matches(result, vector, expected)
 
 
-@pytest.mark.parametrize("hidden_layers", [None, [24, 16]])
-def test_webgpu_steps_match_pytorch(tmp_path, hidden_layers):
+@pytest.mark.parametrize("options", MODELS, ids=MODEL_IDS)
+def test_webgpu_steps_match_pytorch(tmp_path, options):
     package = _webgpu_package()
     if package is None:
         pytest.skip("Dawn for Node is not installed: cd web && npm install --no-save webgpu")
-    payload, vector, expected = _scenario(hidden_layers)
+    payload, vector, expected = _scenario(*options)
     payload["webgpu"] = (package / "index.js").as_uri()
     result = _node(tmp_path, """
 const { create, globals } = await import(input.webgpu);
@@ -150,6 +159,72 @@ done({ vector: Array.from(vector), states, backend: world.backend });
         pytest.skip(result["skip"])
     assert result["backend"] == "webgpu", "the GPU world fell back to the CPU"
     _assert_matches(result, vector, expected)
+
+
+def test_javascript_orientation_turns_a_steered_tree_exactly_by_a_quarter(tmp_path):
+    """Facing a quarter turn further grows the same tree turned by a quarter (+x to +y)."""
+    payload, _, _ = _scenario([24, 16], steer=True, scaled=True)
+    shape = (1, payload["manifest"]["channels"], 8, 8, 8)
+    state = torch.from_numpy(np.frombuffer(base64.b64decode(payload["state"]), dtype="<f4").copy()).reshape(shape)
+    turn = lambda tensor: torch.rot90(tensor, -1, dims=(-2, -1))
+    payload["turned_state"] = _b64(turn(state))
+    payload["turned_masks"] = [turn(torch.tensor(mask).reshape(8, 8, 8)).flatten().tolist() for mask in payload["masks"]]
+    result = _node(tmp_path, """
+const grow = (state, masks, orientation) => {
+  const world = new nca.World(input.manifest, input.manifest.model);
+  world.setGenome(nca.genomeVector(input.manifest, 'conifer', input.genes, input.style));
+  world.setOrientation(orientation);
+  world.state.set(nca.decode(state));
+  return masks.map((mask) => { world.step(Uint8Array.from(mask)); return Array.from(world.state); });
+};
+done({
+  facing: grow(input.state, input.masks, 0),
+  turned: grow(input.turned_state, input.turned_masks, Math.PI / 2),
+  unturned: grow(input.turned_state, input.turned_masks, 0),
+});
+""", payload)
+    for facing, turned, unturned in zip(result["facing"], result["turned"], result["unturned"]):
+        want = turn(torch.tensor(facing, dtype=torch.float32).reshape(shape)).flatten().numpy()
+        np.testing.assert_allclose(np.asarray(turned, dtype=np.float32), want, atol=2e-5)
+    # Without the orientation the turned tree reads its gradients in the wrong frame.
+    assert np.abs(np.asarray(result["unturned"][-1]) - want).max() > 1e-3
+
+
+def test_webgpu_orientation_matches_the_cpu(tmp_path):
+    package = _webgpu_package()
+    if package is None:
+        pytest.skip("Dawn for Node is not installed: cd web && npm install --no-save webgpu")
+    payload, _, _ = _scenario([24, 16], steer=True, scaled=True)
+    payload["webgpu"] = (package / "index.js").as_uri()
+    result = _node(tmp_path, """
+const { create, globals } = await import(input.webgpu);
+Object.assign(globalThis, globals);
+const context = await nca.requestGpu(create([]));
+if (!context) { done({ skip: 'no GPU adapter' }); }
+const vector = nca.genomeVector(input.manifest, 'conifer', input.genes, input.style);
+const fire = input.masks.map((mask) => Uint8Array.from(mask));
+const grow = async (world, turn) => {
+  world.setGenome(vector);
+  world.state.set(nca.decode(input.state));
+  world.markDirty?.();
+  await world.advance(2, { fire: fire.slice(0, 2) });
+  world.setOrientation(turn);  // turned mid-growth: the GPU must pick it up
+  await world.advance(2, { fire: fire.slice(2) });
+  return Array.from(world.state);
+};
+const gpu = await nca.GpuWorld.create(context, input.manifest, input.manifest.model);
+done({
+  gpu: await grow(gpu, 1.1),
+  cpu: await grow(new nca.World(input.manifest, input.manifest.model), 1.1),
+  still: await grow(new nca.World(input.manifest, input.manifest.model), 0),
+  backend: gpu.backend,
+});
+""", payload)
+    if "skip" in result:
+        pytest.skip(result["skip"])
+    assert result["backend"] == "webgpu"
+    np.testing.assert_allclose(result["gpu"], result["cpu"], atol=2e-5)
+    assert np.abs(np.asarray(result["cpu"]) - np.asarray(result["still"])).max() > 1e-3  # the turn mattered
 
 
 def test_webgpu_batches_match_single_steps(tmp_path):
@@ -205,6 +280,12 @@ def test_published_models_are_complete():
             weights = np.frombuffer(base64.b64decode(layer["weight"]), dtype="<f4")
             assert weights.size == layer["in"] * layer["out"] and np.isfinite(weights).all()
             assert np.frombuffer(base64.b64decode(layer["bias"]), dtype="<f4").size == layer["out"]
+        if "gene_scale" in model:
+            scale = model["gene_scale"]
+            assert np.frombuffer(base64.b64decode(scale["weight"]), dtype="<f4").size == layers[0]["out"] * genome_size
+            assert np.frombuffer(base64.b64decode(scale["bias"]), dtype="<f4").size == layers[0]["out"]
         checkpoint = ROOT / "runs" / model["run"] / "checkpoints" / model["checkpoint"]
         if checkpoint.is_file():  # runs/ is local only; CI checks the structure above
-            assert export_web.export_model(checkpoint.parents[1], family)["layers"] == layers
+            exported = export_web.export_model(checkpoint.parents[1], family)
+            assert {key: exported.get(key) for key in ("layers", "steer", "gene_scale")} == \
+                {key: model.get(key) for key in ("layers", "steer", "gene_scale")}

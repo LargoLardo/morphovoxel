@@ -388,6 +388,13 @@ def test_deepening_only_repeats_the_last_hidden_width():
         NeuralCA3D(13, 8, 0, 0.5, 0, gene_modulation=True)
 
 
+def _export_web():
+    spec = importlib.util.spec_from_file_location("export_web", ROOT / "scripts/export_web.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 @pytest.mark.parametrize("options", [{"gene_modulation": True}, {"hidden_layers": [8, 8], "deepen_initialization": True}])
 def test_architecture_options_train_and_reopen_for_the_benchmark(small_variation, options):
     from morphovoxel.lab import LabSession
@@ -396,12 +403,9 @@ def test_architecture_options_train_and_reopen_for_the_benchmark(small_variation
     session = LabSession.from_run(run, requested_device="cpu", requested_checkpoint="latest.pt")
     assert session.model.gene_modulation == bool(options.get("gene_modulation"))
     assert list(session.model.hidden_layers) == options.get("hidden_layers", [8])
-    if session.model.gene_modulation:
-        spec = importlib.util.spec_from_file_location("export_web", ROOT / "scripts/export_web.py")
-        export_web = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(export_web)
-        with pytest.raises(ValueError, match="does not run gene_modulation"):
-            export_web.export_model(run, "weeping")
+    if session.model.gene_modulation:  # the web app runs these, with the gene scale exported
+        exported = _export_web().export_model(run, "weeping")
+        assert exported["steer"] is False and set(exported["gene_scale"]) == {"weight", "bias"}
 
 
 def test_without_deepening_a_run_keeps_its_specialists_layers(small_variation):
@@ -469,6 +473,8 @@ def test_steered_clamped_runs_train_and_reopen_for_the_benchmark(small_variation
                  "gene_modulation": True})
     model = LabSession.from_run(run, requested_device="cpu", requested_checkpoint="latest.pt").model
     assert model.steer_style and model.state_clamp == 4.0 and model.gene_modulation
+    with pytest.raises(ValueError, match="does not run state_clamp"):  # the web app has no clamp yet
+        _export_web().export_model(run, "weeping")
 
 
 def test_v3_config_is_the_pair_on_arm_plus_steering_and_modulation():
@@ -497,3 +503,41 @@ def test_organism_damage_runs_on_every_device(device):
         damaged, mask = damage_3d(state, 0.25, kind, 5, scale="organism")
         assert damaged.device.type == mask.device.type == torch.device(device).type
         assert mask.any(), kind
+
+
+def test_soft_skeleton_keeps_lines_and_thins_solids():
+    from morphovoxel.training.losses import soft_skeleton
+
+    line = torch.zeros(1, 12, 12, 12)
+    line[0, 2:10, 6, 6] = 1
+    torch.testing.assert_close(soft_skeleton(line, 3), line)  # a one-voxel line is its own centreline
+    zz, yy, xx = torch.meshgrid(*(torch.arange(12.0),) * 3, indexing="ij")
+    ball = (((zz - 6) ** 2 + (yy - 6) ** 2 + (xx - 6) ** 2) <= 16).float()[None]
+    skeleton = soft_skeleton(ball, 4)
+    assert float(skeleton.sum()) < 0.1 * float(ball.sum()) and float((skeleton * (1 - ball)).sum()) == 0
+
+
+def test_cldice_is_opt_in_and_makes_lost_branches_cost_more_than_soft_dice():
+    from morphovoxel.targets import make_tree_target
+
+    layout = StateLayout(4, 2)
+    occupancy, materials = make_tree_target(TreeGenome("weeping", (0.0,) * 9, style_seed=42), 16)
+    target = torch.from_numpy(occupancy)[None]
+    material = torch.from_numpy(materials)[None]
+    state = torch.zeros(1, layout.channels, 16, 16, 16)
+    state[:, 0] = target
+    weights = {"occupancy": 1.0, "soft_dice": 1.0}
+    exact, components = morphology_loss(state, target, material, layout, weights)
+    assert "cldice" not in components
+    on, on_components = morphology_loss(state, target, material, layout, {**weights, "cldice": 1.0})
+    assert float(on_components["cldice"]) < 1e-6 and torch.allclose(on, exact, atol=1e-6)
+    pruned = state.clone()
+    pruned[:, 0][torch.from_numpy(materials == 2)[None]] = 0  # every branch lost, the leaves left floating
+    _, lost = morphology_loss(pruned, target, material, layout, {**weights, "cldice": 1.0})
+    assert float(lost["cldice"]) > 1.5 * float(lost["soft_dice"])
+    # Inside (0, 1), since the occupancy clamp passes no gradient at its ends.
+    inside = pruned.clone()
+    inside[:, 0] = inside[:, 0] * 0.96 + 0.02
+    inside.requires_grad_()
+    morphology_loss(inside, target, material, layout, {"cldice": 1.0})[1]["cldice"].backward()
+    assert torch.isfinite(inside.grad).all() and inside.grad[:, 0].abs().sum() > 0
