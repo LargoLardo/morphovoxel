@@ -207,7 +207,9 @@ def make_tree_target(
     taper = 0.55
     for fraction in np.linspace(0, 1, max(4, int(height * 2))):
         point = center + (top - center) * fraction
-        _ball(trunk, *point, max(0.55, thickness * (1 - taper * fraction * 0.72)) * scale)
+        # A conifer's trunk, visible between its tiers (version 8), narrows to its leader.
+        shrink = 0.85 * fraction if genome.family == "conifer" else taper * fraction * 0.72
+        _ball(trunk, *point, max(0.55, thickness * (1 - shrink)) * scale)
     _centerline(trunk, center, top)
 
     density = _normalized(genome, "branch_density")
