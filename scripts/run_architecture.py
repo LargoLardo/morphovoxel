@@ -17,6 +17,8 @@ is the ablations' pair_on recipe (configs/tree_family.yaml, variation curriculum
   steered_clip5/20   steered with gradient_clip 5 or 20 instead of 1
   steered_pair3      steered with counterfactual_weight 3
   steered_modulated_clamp / _fresh   steered_modulated plus state_clamp, or fresh_fraction 0.0625
+  steered_modulated_pair3_trunk      plus counterfactual_weight 3 and trunk_dice 1.0
+  steered_modulated_focus_trunk      plus extra pairs for the four weakest genes and trunk_dice 1.0
 
 Runs are runs/ARCH_<arm>_s<seed>. Finished steps are skipped and an interrupted run
 resumes from its latest checkpoint. Writes runs/ARCHITECTURE/summary.md, with paired
@@ -39,6 +41,7 @@ from morphovoxel.config import load_config  # noqa: E402
 from morphovoxel.metrics import paired_bootstrap_interval  # noqa: E402
 
 ROOT = ablations.ROOT
+TRUNK_WEIGHTS = {**load_config(ROOT / "configs/tree_family.yaml")["loss_weights"], "trunk_dice": 1.0}
 ARMS = {  # arm: (recipe, changes)
     "current": ("pair_on", {}),
     "modulated": ("pair_on", {"gene_modulation": True}),
@@ -53,6 +56,14 @@ ARMS = {  # arm: (recipe, changes)
     "steered_pair3": ("pair_on", {"steer_style": True, "counterfactual_weight": 3.0}),
     "steered_modulated_clamp": ("pair_on", {"steer_style": True, "gene_modulation": True, "state_clamp": True}),
     "steered_modulated_fresh": ("pair_on", {"steer_style": True, "gene_modulation": True, "fresh_fraction": 0.0625}),
+    # Weak genes and lost trunks (reports/architecture.md, "Weak genes"): a heavier pair
+    # loss or extra pairs for the weakest genes, each with the trunk weighted like leaves.
+    "steered_modulated_pair3_trunk": ("pair_on", {"steer_style": True, "gene_modulation": True,
+                                                  "counterfactual_weight": 3.0, "loss_weights": TRUNK_WEIGHTS}),
+    "steered_modulated_focus_trunk": ("pair_on", {"steer_style": True, "gene_modulation": True,
+                                                  "gene_focus_weights": {"canopy_spread": 3, "branch_density": 3,
+                                                                         "trunk_thickness": 2, "root_canopy_allocation": 2},
+                                                  "loss_weights": TRUNK_WEIGHTS}),
 }
 METRICS = ("gene_response", "mean_iou", "worst_iou", "base_iou_style42", "dead_cases", "max_state", "mean_drift")
 
