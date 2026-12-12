@@ -5,7 +5,7 @@
 Every arm starts from runs/WEB_<family>_s0/checkpoints/latest.pt (the published website
 model: steer_style + gene_modulation, pair_on recipe) with configs/tree_family.yaml and a
 fresh optimizer and pool, as the ablations' ``live`` arm did. Runs are
-runs/LIVE_<arm>_<family>_s<seed>. In-training validation is off (validation_steps: 0);
+runs/LIVE_<arm>[_i<iterations> unless 2,000]_<family>_s<seed>. In-training validation is off (validation_steps: 0);
 each final latest.pt is scored with morphovoxel.benchmark (unchanged protocol) and
 scripts/live_eval.py. Finished steps are skipped.
 """
@@ -70,7 +70,8 @@ def main() -> None:
     configs = ROOT / "runs/LIVE/configs"
     configs.mkdir(parents=True, exist_ok=True)
     for arm in args.arms:
-        run = ROOT / "runs" / f"LIVE_{arm}_{args.family}_s{args.seed}"
+        budget = "" if args.iterations == ITERATIONS else f"_i{args.iterations}"
+        run = ROOT / "runs" / f"LIVE_{arm}{budget}_{args.family}_s{args.seed}"
         ablations.train(run, config_for(arm, args.family, args.seed, args.iterations), configs)
         if args.skip_eval:
             continue
