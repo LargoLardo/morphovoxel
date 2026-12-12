@@ -39,6 +39,8 @@ ARMS = {
     # Twice the variation rehearsal (fresh gene growth), fewer holds; edits unchanged.
     "gt_mix": {"family_curriculum": "gene_transition",
                "transition_batch_mix": {"neutral": .2, "variation": .4, "hold": .15, "edit": .25}},
+    # A second 64-unit layer inserted as the identity (starts as the website rule), then edits.
+    "gt_deep": {"family_curriculum": "gene_transition", "hidden_layers": [64, 64], "deepen_initialization": True},
 }
 
 

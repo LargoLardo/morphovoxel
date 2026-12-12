@@ -62,3 +62,35 @@ def test_default_mix_and_horizons_are_unchanged(tmp_path, monkeypatch):
 def test_edit_options_require_gene_transitions(tmp_path):
     with pytest.raises(ValueError, match="gene_transition"):
         train(_config(tmp_path, family_curriculum="variation", transition_edit_rollout_steps=3))
+
+
+def test_a_gene_model_deepens_to_exactly_its_rule(tmp_path):
+    from morphovoxel.checkpointing import initialize_tree_family, save_checkpoint
+    from morphovoxel.genomes import TreeGenome, tree_genome_tensor
+    from morphovoxel.model_3d import NeuralCA3D
+    from morphovoxel.rollout import rollout
+    from morphovoxel.seeding import seed_state
+    from morphovoxel.state import StateLayout
+
+    layout = StateLayout(4, 2)
+    torch.manual_seed(3)
+    source = NeuralCA3D(layout.channels, 8, TreeGenome.model_size(), .5, 0, gene_modulation=True, steer_style=True)
+    with torch.no_grad():
+        for parameter in source.parameters():
+            parameter.normal_(0, .3)
+    path = tmp_path / "gene.pt"
+    save_checkpoint(path, source, config={"model_kind": "tree_gene", "hidden_layers": [8], "gene_modulation": True,
+                                          "steer_style": True, "tree_genome": {"family": "weeping"}})
+    deeper = NeuralCA3D(layout.channels, 8, TreeGenome.model_size(), .5, 0, hidden_layers=[8, 8],
+                        gene_modulation=True, steer_style=True)
+    initialize_tree_family(path, deeper, deepen=True)
+    state = seed_state(2, 8, layout, dimensions=3)
+    genome = tree_genome_tensor([TreeGenome(family="weeping", style_seed=970806).with_values({"height": .7})] * 2)
+    torch.manual_seed(0)
+    expected, _ = rollout(source, state, 6, genome)
+    torch.manual_seed(0)
+    actual, _ = rollout(deeper, state, 6, genome)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=1e-6)
+    with pytest.raises(Exception):  # without deepening, the layers must match
+        initialize_tree_family(path, NeuralCA3D(layout.channels, 8, TreeGenome.model_size(), .5, 0, hidden_layers=[8, 8],
+                                                gene_modulation=True, steer_style=True))

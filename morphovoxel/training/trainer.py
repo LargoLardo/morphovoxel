@@ -340,8 +340,8 @@ def train(config: dict) -> Path:
         # Continuing trained weights requires the checkpoint's architecture.
         # Preset defaults must not silently add context or resize its channels.
         # deepen_initialization is the one exception: it asks for extra hidden layers
-        # on top of a specialist's, inserted as the identity.
-        deepen = bool(config.get("deepen_initialization")) and source_kind == "tree_specialist" and not config.get("resume")
+        # on top of a specialist's or gene model's, inserted as the identity.
+        deepen = bool(config.get("deepen_initialization")) and source_kind in {"tree_specialist", "tree_gene"} and not config.get("resume")
         for key in ("hidden_layers", "model_width", "hidden_channels", "materials", "fire_rate", "gene_modulation",
                     "steer_style", "state_clamp", "state_limit"):
             if key in source_config and not (deepen and key == "hidden_layers"):

@@ -360,11 +360,12 @@ def load_model_payload(
 
 
 def deepen_specialist(source: NeuralCA3D, hidden_layers) -> NeuralCA3D:
-    """A copy of a specialist with extra hidden layers that pass values through unchanged.
+    """A copy of a specialist or gene model with extra hidden layers that pass values through unchanged.
 
     Each added layer is the identity on the last hidden width. Its input comes out of
     a ReLU, so it is never negative, and ReLU(identity(h)) = h: the rule is unchanged
-    and training can then use the new layer.
+    and training can then use the new layer. A gene model keeps its gene modulation
+    (on the first layer), steering and clamp.
     """
     hidden_layers, kept = tuple(hidden_layers), tuple(source.hidden_layers)
     width = kept[-1]
@@ -375,9 +376,12 @@ def deepen_specialist(source: NeuralCA3D, hidden_layers) -> NeuralCA3D:
     parameter = next(source.parameters())
     deeper = NeuralCA3D(
         source.channels, hidden_layers[0], source.genome_size, source.fire_rate, source.context_channels,
-        hidden_layers=hidden_layers,
+        hidden_layers=hidden_layers, gene_modulation=source.gene_modulation, steer_style=source.steer_style,
+        state_clamp=source.state_clamp,
     ).to(device=parameter.device, dtype=parameter.dtype)
     with torch.no_grad():
+        if source.gene_scale is not None:
+            deeper.gene_scale.load_state_dict(source.gene_scale.state_dict())
         for index in range(len(kept)):
             deeper.update[2 * index].load_state_dict(source.update[2 * index].state_dict())
         for index in range(len(kept), len(hidden_layers)):
@@ -390,8 +394,8 @@ def deepen_specialist(source: NeuralCA3D, hidden_layers) -> NeuralCA3D:
 def initialize_tree_family(path: str | Path, model: TreeFamilyNCA3D | NeuralCA3D, *, deepen: bool = False) -> None:
     """Transfer compatible tree weights into a fresh genome curriculum.
 
-    With ``deepen``, a specialist with fewer hidden layers is first deepened
-    by :func:`deepen_specialist`, so the new model still starts as exactly its rule.
+    With ``deepen``, a specialist or gene model with fewer hidden layers is first
+    deepened by :func:`deepen_specialist`, so the new model still starts as exactly its rule.
     """
     payload = torch.load(path, map_location="cpu", weights_only=False)
     if not isinstance(payload, dict):
@@ -401,7 +405,18 @@ def initialize_tree_family(path: str | Path, model: TreeFamilyNCA3D | NeuralCA3D
         raise CheckpointCompatibilityError("initialization checkpoint metadata must be a mapping")
     kind = metadata.get("model_kind")
     destination_kind = "tree_family" if isinstance(model, TreeFamilyNCA3D) else "tree_gene"
-    if kind == destination_kind:
+    source_layers = tuple((payload.get("config") or {}).get("hidden_layers") or model.hidden_layers)
+    if kind == destination_kind == "tree_gene" and deepen and source_layers != tuple(model.hidden_layers):
+        # A gene model deepened the same way: the new model starts as exactly its rule.
+        source_config = payload.get("config") or {}
+        source = NeuralCA3D(
+            model.channels, source_layers[0], model.genome_size, model.fire_rate, model.context_channels,
+            hidden_layers=source_layers, gene_modulation=bool(source_config.get("gene_modulation", False)),
+            steer_style=model.steer_style, state_clamp=model.state_clamp,
+        ).to(next(model.parameters()).device)
+        load_model_payload(payload, source, checkpoint_path=path, expected_model_kind=kind)
+        model.load_state_dict(deepen_specialist(source, model.hidden_layers).state_dict())
+    elif kind == destination_kind:
         load_model_payload(payload, model, checkpoint_path=path, expected_model_kind=kind)
     elif kind == "tree_specialist":
         source_layers = (payload.get("config") or {}).get("hidden_layers") or model.hidden_layers
