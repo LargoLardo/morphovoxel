@@ -21,6 +21,7 @@ is the ablations' pair_on recipe (configs/tree_family.yaml, variation curriculum
   steered_modulated_focus_trunk      plus extra pairs for the four weakest genes and trunk_dice 1.0
   steered_modulated_16k / weakgene_16k   16,000 updates: the website recipe, and pair weight 3 +
                                      focus 2 on the four weakest genes + trunk_dice 1.0
+  weakgene_16k_rv                    weakgene_16k plus loss_weights.relative_volume 1.0
 
 Runs are runs/ARCH_<arm>_s<seed>. Finished steps are skipped and an interrupted run
 resumes from its latest checkpoint. Writes runs/ARCHITECTURE/summary.md, with paired
@@ -73,6 +74,13 @@ ARMS = {  # arm: (recipe, changes)
                                  "counterfactual_weight": 3.0, "loss_weights": TRUNK_WEIGHTS,
                                  "gene_focus_weights": {"canopy_spread": 2, "branch_density": 2,
                                                         "trunk_thickness": 2, "root_canopy_allocation": 2}}),
+    # The weak-gene recipe's worst case is an overgrown short tree (height -1, 2.6x its
+    # target's voxels): add the overgrowth loss relative to the target's own mass.
+    "weakgene_16k_rv": ("pair_on", {"steer_style": True, "gene_modulation": True, "iterations": 16000,
+                                    "counterfactual_weight": 3.0,
+                                    "loss_weights": {**TRUNK_WEIGHTS, "relative_volume": 1.0},
+                                    "gene_focus_weights": {"canopy_spread": 2, "branch_density": 2,
+                                                           "trunk_thickness": 2, "root_canopy_allocation": 2}}),
 }
 METRICS = ("gene_response", "mean_iou", "worst_iou", "base_iou_style42", "dead_cases", "max_state", "mean_drift")
 
