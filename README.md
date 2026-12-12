@@ -26,13 +26,49 @@ place. A local dashboard trains models, shows growth live, and lets you edit gen
 tree in 3D. A static [web app](#web-app) lets anyone grow the trained trees in their
 browser, on their own GPU.
 
-The short answer: the base weeping tree grows reliably and holds its shape (0.97 IoU after
-1,024 steps), but the genes only partly steer it. Trees get about 37% of the voxels a gene
-should change right, against a goal of 70%, so the weeping prototype has not yet passed its
-benchmark. In the other three families, some seeds die in their first few steps and never
-regrow.
+The short answer: all four tree families grow their base tree reliably (IoU .996–1.000 after
+1,024 steps), genes steer them on about 70% of the voxels they should change (the goal is
+70%), and a grown tree remodels itself when its genes change. No model passes the full
+benchmark yet, which needs every case to pass every gate.
+
+## Website models (December 2026)
+
+Each family's model is trained in three stages:
+1. **A specialist** for the base tree (8,000 updates).
+2. **48,000 gene updates.** Cells read the tree's own frame, genes scale the network's
+   units, there are two 64-unit hidden layers, and the loss gives extra weight to weak
+   genes and the trunk.
+3. **4,000 edit updates** (live remodelling).
+
+Broad canopy uses its 28,500-update checkpoint, because the run diverged after 35,000.
+Details are in the [report](reports/architecture.md#final-website-models).
+
+| Family | Gene response | Mean shape IoU | Base IoU | Dead growths (of 140) | Live edit |
+| --- | --- | --- | --- | --- | --- |
+| Weeping | .450 → **.680** | .642 → **.698** | .990 → **.997** | 0 → 0 | .157 → **.608** |
+| Conifer (now tiered) | .589 → **.701** | .807 → **.837** | .921 → **.997** | 0 → 0 | .034 → **.763** |
+| Broad canopy | .496 → **.713** | .634 → **.718** | .989 → **1.000** | 0 → 4 | → **.623** |
+| Branching | .531 → **.665** | .668 → .664 | .966 → **.996** | 6 → 19 | .163 → **.606** |
+
+The first four columns compare the previous website model with the new gene network. Live
+edit compares the gene network alone with both networks: it is the share of changed voxels
+right 1,024 steps after a gene change on a grown tree (`scripts/live_eval.py`).
+
+**Two networks per tree.** A tree grows with its gene network and remodels with an
+edit-trained one. A single network had to trade fresh growth for remodelling; two keep
+both ([report](reports/architecture.md#two-networks-per-tree)).
+
+**What still fails**
+- **Gene response:** half-size edits (±0.5). Full-size edits mostly pass.
+- **Peak state and occupancy:** every model fails both, because the state is unbounded.
+- **Dead seeds:** branching and broad canopy lose a few.
+
+The gate-by-gate counts are in the
+[report](reports/architecture.md#final-website-models).
 
 ## Results
+
+These are the ablations that chose the training recipe: 8,000-update weeping arms. The website models are [above](#website-models-december-2026).
 
 Each weeping arm starts from the same specialist (8,000 updates from scratch) and trains for
 another 8,000 updates with three training seeds; `live` continues from each `pair_on` checkpoint. Each final checkpoint is scored
@@ -84,26 +120,11 @@ fresh seeds and rejects checkpoints under which more of them die.
 
 ### Where it stands
 
-The weeping prototype passes when every gate below holds, on the benchmark's seeds and again
-on its held-out confirmation seeds, and the grown and edited trees also pass a visual check.
-The gates are defined in [`morphovoxel/benchmark.py`](morphovoxel/benchmark.py).
-
-Each shape gate must hold in every benchmark case, not just on average. Only the base tree
-passes so far. These are the `pair_on` checkpoints, over all three seeds:
-
-| Gate | Needs | Mean | Worst case | |
-| --- | --- | ---: | ---: | :---: |
-| Original-style base IoU | ≥ .90 | .974 | .956 | ✅ |
-| Every other final shape IoU | ≥ .70 | .525 | .103 | ❌ |
-| Material accuracy | ≥ .90 | .926 | .105 | ❌ |
-| Largest connected fraction | ≥ .85 | .966 | .379 | ❌ |
-| Late drift (896 → 1,024 steps) | ≤ .05 | .005 | .246 | ❌ |
-| Peak state magnitude | ≤ 4 | 8.0 | 8.6 | ❌ |
-| Cells with occupancy outside 0–1 | 0 | .246 | .258 | ❌ |
-| Gene response | ≥ .70 | .365 | | ❌ |
-| Live-edit accuracy | ≥ .70 | .446 (`live`: .567) | | ❌ |
-
-Full tables, per-seed values and per-gene gains: [reports/ablations.md](reports/ablations.md).
+The prototype passes when every gate holds in every benchmark case, on the benchmark's seeds
+and on its held-out confirmation seeds, and the trees also pass a visual check. The gates
+are defined in [`morphovoxel/benchmark.py`](morphovoxel/benchmark.py). The current models'
+status is [above](#website-models-december-2026). Full ablation tables:
+[reports/ablations.md](reports/ablations.md).
 
 ## Quick start to train your own model
 

@@ -210,7 +210,28 @@ Gene models, against the models on the website before them (old → new):
 | Branching | .531 → **.665** | .668 → .664 | .000 → .000 | .966 → **.996** | 6 → 19 | 13.6 → 21.0 |
 
 The old conifer was a plain cone (target version 6). No model passes the benchmark, which
-needs every case to pass every gate. The README lists the passing cases per gate.
+needs every case to pass every gate. Cases passing each gate, old → new:
+
+| Gate | Needs | Weeping | Conifer | Broad canopy | Branching |
+| --- | --- | --- | --- | --- | --- |
+| Base IoU, style 42 | ≥ .90 | 2/2 → 2/2 | 1/2 → 2/2 | 2/2 → 2/2 | 2/2 → 2/2 |
+| Every other shape IoU | ≥ .70 | 42 → 78 of 138 | 127 → 115 of 138 | 33 → 100 of 138 | 73 → 102 of 138 |
+| Gene response | ≥ .70 | 8 → 64 of 128 | 54 → 78 of 128 | 22 → 66 of 128 | 22 → 72 of 128 |
+| Material accuracy | ≥ .90 | 139 → 134 of 140 | 140 → 140 | 134 → 132 of 140 | 128 → 120 of 140 |
+| Largest connected fraction | ≥ .85 | 116 → 119 of 140 | 140 → 139 of 140 | 139 → 136 of 140 | 119 → 117 of 140 |
+| Late drift | ≤ .05 | 138 → 139 of 140 | 140 → 140 | 136 → 135 of 140 | 138 → 140 of 140 |
+| Peak state | ≤ 4 | fail → fail | fail → fail | fail → fail | fail → fail |
+| Occupancy within 0–1 | every cell | fail → fail | fail → fail | fail → fail | fail → fail |
+
+Gene response fails almost only on half-size edits:
+
+| Edit size | Weeping | Conifer | Broad canopy | Branching |
+| --- | --- | --- | --- | --- |
+| ±1: response (cases passing) | .80 (28/32) | .92 (32/32) | .83 (26/32) | .77 (26/32) |
+| ±.5: response (cases passing) | .56 (4/32) | .48 (7/32) | .60 (7/32) | .56 (10/32) |
+
+Training pairs for the five focused genes always use ±1. The other genes use
+in-between values half the time.
 
 - **Broad canopy diverged** after about 35,000 updates. Its loss rose from a median of
   2.5 to 15, and its trees shrank (156 to 69 voxels in validation) and fragmented (largest
