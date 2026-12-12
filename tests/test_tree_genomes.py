@@ -102,7 +102,7 @@ def test_16_cube_targets_are_unchanged_by_radius_scaling():
     assert digest.hexdigest() == "2c8184a681e60569fbfa8d8d897ebb5f72e5f783bdd1ba7c89b9528edf164dfb"
 
 
-def test_version_8_changed_only_the_conifer():
+def test_versions_8_and_9_changed_only_the_conifer():
     """The other families' 16^3 targets are byte-identical to version 7's (and 6's)."""
     import hashlib
 
@@ -129,3 +129,17 @@ def test_32_cube_targets_keep_the_16_cube_proportions(family):
         thinnest = genes[0] == -1.0
         assert (0.55 if thinnest else 0.85) < large.sum() / upscaled.sum() < 1.15
         assert (large & upscaled).sum() / (large | upscaled).sum() > (0.3 if thinnest else 0.45)
+
+
+@pytest.mark.parametrize("height", [-1.0, -0.5])
+def test_32_cube_short_dense_conifers_keep_their_tiers(height):
+    """Short, dense conifers pack tiers closely; at 32^3 their minimum thickness scales with
+    the grid, so the tiers do not thin to half their 16^3 volume."""
+    genes = [0.0] * 9
+    genes[0], genes[2] = height, 1.0  # height, branch_density
+    genome = TreeGenome("conifer", tuple(genes), style_seed=42)
+    small = make_tree_target(genome, 16)[0] > 0.5
+    large = make_tree_target(genome, 32)[0] > 0.5
+    upscaled = small.repeat(2, 0).repeat(2, 1).repeat(2, 2)
+    assert 0.9 < large.sum() / upscaled.sum() < 1.1
+    assert (large & upscaled).sum() / (large | upscaled).sum() > 0.6

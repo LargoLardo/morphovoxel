@@ -119,6 +119,26 @@ def base_reference(payload: dict, path, model, recipe: dict) -> dict:
         model.load_state_dict(current)
 
 
+def fit_reference(state: dict, model) -> dict:
+    """The base snapshot for ``model``: unchanged when it fits, or deepened with the same
+    identity layers when the model was deepened from a checkpoint that carried it."""
+    current = model.state_dict()
+    if state.keys() == current.keys() and all(state[key].shape == current[key].shape for key in state):
+        return state
+    from ..checkpointing import deepen_specialist
+    from ..model_3d import NeuralCA3D
+
+    if type(model) is not NeuralCA3D:
+        raise ValueError("the base snapshot does not fit this model and only a gene model can be deepened")
+    layers = sorted(int(key.split(".")[1]) for key in state if key.startswith("update.") and key.endswith(".weight"))
+    hidden = [int(state[f"update.{index}.weight"].shape[0]) for index in layers[:-1]]
+    source = NeuralCA3D(model.channels, hidden[0], model.genome_size, model.fire_rate, model.context_channels,
+                        hidden_layers=hidden, gene_modulation=model.gene_modulation, steer_style=model.steer_style,
+                        state_clamp=model.state_clamp)
+    source.load_state_dict(state)
+    return {key: value.detach().cpu().clone() for key, value in deepen_specialist(source, model.hidden_layers).state_dict().items()}
+
+
 def family_pool(data: FamilyData, size: int, layout, config: dict, seed: int) -> StatePool:
     states = seed_state(
         len(data.genomes) // 2, size, layout, dimensions=3,

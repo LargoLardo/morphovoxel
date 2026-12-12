@@ -31,7 +31,7 @@ from ..validation import VALIDATION_SCHEMA_VERSION, ValidationCase, ValidationCr
 from .losses import StateTrajectoryPenalty, _distance_field, changed_voxel_loss, counterfactual_loss, morphology_loss, prepare_morphology_targets, seed_stability_loss
 from .family import curriculum_sampling_options, curriculum_values, family_style_seeds, gene_focus_weights, gene_condition_schedule, sample_counterfactual_family_data, sample_transition_destinations, validate_family_styles
 from .state_pool import PoolBatch, StatePool
-from .transition import base_reference, family_pool, replay_recipe, replay_sampling_options, retention_panel, retention_metrics, retention_failures, inherit_retention, survival_metrics, survival_settings, transition_rank
+from .transition import base_reference, family_pool, fit_reference, replay_recipe, replay_sampling_options, retention_panel, retention_metrics, retention_failures, inherit_retention, survival_metrics, survival_settings, transition_rank
 
 LOGGER = logging.getLogger(__name__)
 
@@ -386,6 +386,22 @@ def _cosine_factor(step: int, *, total: int, floor: float) -> float:
     return floor + (1 - floor) * 0.5 * (1 + math.cos(math.pi * min(step, total) / total))
 
 
+def _inherit_rule_options(config: dict, source_config: dict) -> None:
+    """A genome-conditioned checkpoint keeps its steering and clamp.
+
+    Neither has weights, so a strict load cannot catch a mismatch: the weights would
+    silently run in another frame or without their clamp. The clamp is copied as the
+    source's number, so the run's own ``state_limit`` (losses, validation) stays its own.
+    """
+    # Only differences are written: an unchanged config keeps a resumed run's best checkpoint comparable.
+    steer = bool(source_config.get("steer_style", False))
+    if bool(config.get("steer_style", False)) != steer:
+        config["steer_style"] = steer
+    clamp = model_options(source_config)["state_clamp"]
+    if model_options(config)["state_clamp"] != clamp:
+        config["state_clamp"] = clamp or False
+
+
 def train(config: dict) -> Path:
     """Train an NCA and persist a reproducible, visualizable run."""
     config = dict(config)
@@ -426,11 +442,21 @@ def train(config: dict) -> Path:
         # deepen_initialization is the one exception: it asks for extra hidden layers
         # on top of a specialist's or gene model's, inserted as the identity.
         deepen = bool(config.get("deepen_initialization")) and source_kind in {"tree_specialist", "tree_gene"} and not config.get("resume")
-        for key in ("hidden_layers", "model_width", "hidden_channels", "materials", "fire_rate", "gene_modulation",
-                    "steer_style", "state_clamp", "state_limit"):
+        inherited = ("hidden_layers", "model_width", "hidden_channels", "materials", "fire_rate")
+        if source_kind != "tree_specialist":  # a specialist has none of these; the new model may add them
+            inherited += ("gene_modulation",)
+            _inherit_rule_options(config, source_config)
+        for key in inherited:
             if key in source_config and not (deepen and key == "hidden_layers"):
                 config[key] = source_config[key]
         config["environment_conditioning"] = bool(source_metadata.get("context_channels", 0))
+    elif model_kind in {"tree_family", "tree_gene"} and source_path:
+        source_checkpoint = torch.load(source_path, map_location="cpu", weights_only=False)
+        source_checkpoint = source_checkpoint if isinstance(source_checkpoint, dict) else {}
+        source_config = source_checkpoint.get("config") or {}
+        if (source_checkpoint.get("metadata") or source_config).get("model_kind") in {"tree_family", "tree_gene"}:
+            _inherit_rule_options(config, source_config)
+        del source_checkpoint
     tree_gene = model_kind == "tree_gene"
     tree_conditioned = model_kind in {"tree_family", "tree_gene"}
     if tree_gene:
@@ -481,6 +507,8 @@ def train(config: dict) -> Path:
     genome_size = TreeGenome.model_size() if tree_conditioned else 0
     context_channels = len(ENVIRONMENT_CHANNELS) if bool(config.get("environment_conditioning", tree_conditioned)) else 0
     architecture = model_options(config)
+    if not tree_conditioned and any(architecture[key] for key in ("gene_modulation", "steer_style", "state_clamp")):
+        raise ValueError("specialists run without gene_modulation, steer_style or state_clamp; add them to the gene model")
     if model_kind == "tree_family":
         model = TreeFamilyNCA3D(
             layout.channels, int(config.get("model_width", 32)), genome_size,
@@ -625,6 +653,8 @@ def train(config: dict) -> Path:
         if curriculum_values(start - curriculum_start, curriculum_iterations, config)["curriculum_stage"] != "basics":
             if "base_reference" not in transition_state:
                 transition_state["base_reference"] = base_reference(restored or source_payload or {}, source_path, model, recipe)
+            # A gene checkpoint's snapshot has its own layers; a model deepened from it needs them deepened too.
+            transition_state["base_reference"]["model"] = fit_reference(transition_state["base_reference"]["model"], model)
             original_recipe = transition_state["base_reference"]["recipe"]
             for key in ("neutral_genome", "environment"):
                 if key in original_recipe:

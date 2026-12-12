@@ -286,6 +286,13 @@ def test_published_models_are_complete():
             assert np.frombuffer(base64.b64decode(scale["bias"]), dtype="<f4").size == layers[0]["out"]
         checkpoint = ROOT / "runs" / model["run"] / "checkpoints" / model["checkpoint"]
         if checkpoint.is_file():  # runs/ is local only; CI checks the structure above
-            exported = export_web.export_model(checkpoint.parents[1], family)
+            # The published weights are the checkpoint's (whatever targets its benchmark used:
+            # export_model refuses to publish a score from superseded targets, tested elsewhere).
+            from morphovoxel.lab import LabSession
+
+            session = LabSession.from_run(checkpoint.parents[1], requested_device="cpu",
+                                          requested_checkpoint=model["checkpoint"])
+            assert session.checkpoint_sha256 == model["sha256"]
+            exported = {"layers": export_web.model_layers(session.model), **export_web.model_extras(session.model)}
             assert {key: exported.get(key) for key in ("layers", "steer", "gene_scale")} == \
                 {key: model.get(key) for key in ("layers", "steer", "gene_scale")}

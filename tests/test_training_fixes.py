@@ -709,3 +709,62 @@ def test_cosine_schedule_trains_and_reaches_its_floor(small_variation):
     payload = torch.load(run / "checkpoints/latest.pt", map_location="cpu", weights_only=False)
     learning_rate = float(small_variation.get("learning_rate", 1e-3))
     assert payload["optimizer"]["param_groups"][0]["lr"] == pytest.approx(learning_rate * 0.25)
+
+
+def test_scores_on_superseded_targets_are_refused_or_rescored(small_variation, monkeypatch):
+    """A benchmark scored before a family's current targets describes a different task."""
+    import json
+    import subprocess
+
+    from morphovoxel.lab import LabSession
+
+    run = train({**small_variation, "run_name": "stale", "gene_modulation": True})
+    session = LabSession.from_run(run, requested_device="cpu", requested_checkpoint="latest.pt")
+    stale = {"checkpoint": str(run / "checkpoints/latest.pt"), "sha256": session.checkpoint_sha256,
+             "family": "weeping", "protocol": {"target_version": 4}, "rows": [], "summary": {}}
+    (run / "benchmark.json").write_text(json.dumps(stale))
+    with pytest.raises(ValueError, match="target version 4"):
+        _export_web().export_model(run, "weeping")
+
+    spec = importlib.util.spec_from_file_location("run_ablations", ROOT / "scripts/run_ablations.py")
+    ablations = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ablations)
+    fresh = {**stale, "protocol": {"target_version": 9}}
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: (run / "benchmark.json").write_text(json.dumps(fresh)))
+    assert ablations.benchmark(run)["protocol"]["target_version"] == 9
+    assert json.loads((run / "benchmark_v4.json").read_text())["protocol"]["target_version"] == 4
+
+
+def test_deepening_a_gene_checkpoint_deepens_its_base_snapshot_for_validation(small_variation):
+    """The retention baseline loads the base snapshot into the deepened model."""
+    from morphovoxel.lab import LabSession
+
+    source = train({**small_variation, "run_name": "shallow", "gene_modulation": True, "steer_style": True})
+    run = train({**small_variation, "run_name": "deepened", "validation_steps": 2,
+                 "initialize_from_checkpoint": str(source / "checkpoints/latest.pt"),
+                 "hidden_layers": [8, 8], "deepen_initialization": True})
+    model = LabSession.from_run(run, requested_device="cpu", requested_checkpoint="latest.pt").model
+    assert list(model.hidden_layers) == [8, 8] and model.steer_style and model.gene_modulation
+
+
+def test_genome_checkpoints_keep_their_steering_and_clamp_in_every_curriculum(small_variation):
+    from morphovoxel.lab import LabSession
+    from morphovoxel.training.trainer import _inherit_rule_options
+
+    config = {"state_limit": 6.0}
+    _inherit_rule_options(config, {"steer_style": True, "state_clamp": True, "state_limit": 4.0})
+    assert config == {"state_limit": 6.0, "steer_style": True, "state_clamp": 4.0}  # the run keeps its own limit
+    source = train({**small_variation, "run_name": "clamped", "steer_style": True, "state_clamp": True})
+    run = train({**small_variation, "run_name": "continued", "family_curriculum": "gene_transition",
+                 "initialize_from_checkpoint": str(source / "checkpoints/latest.pt"),
+                 "steer_style": False, "state_clamp": False})
+    model = LabSession.from_run(run, requested_device="cpu", requested_checkpoint="latest.pt").model
+    assert model.steer_style and model.state_clamp == 4.0
+
+
+@pytest.mark.parametrize("option", ["state_clamp", "steer_style", "gene_modulation"])
+def test_specialists_refuse_options_they_would_ignore(tmp_path, option):
+    with pytest.raises(ValueError, match="specialists run without"):
+        train({"runs_root": str(tmp_path), "device": "cpu", "materials": 4, "hidden_channels": 1, "world_size": 8,
+               "batch_size": 2, "pool_size": 2, "iterations": 1, "rollout_steps": 1, "persistence_steps": 1,
+               "validation_steps": 0, "model_kind": "tree_specialist", option: True})

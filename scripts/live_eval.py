@@ -37,7 +37,6 @@ import torch
 from morphovoxel.genomes import FAMILY_GENE_NAMES, tree_genome_tensor
 from morphovoxel.lab import LabSession
 from morphovoxel.random_utils import fork_rng
-from morphovoxel.rollout import rollout
 from morphovoxel.seeding import seed_state
 from morphovoxel.targets import make_tree_target
 from morphovoxel.validation import ValidationCriteria, validate_gene_transition_sessions
@@ -54,6 +53,14 @@ def _correct(occupancy: np.ndarray, materials: np.ndarray, target: np.ndarray, t
 def _iou(a: np.ndarray, b: np.ndarray) -> float:
     union = (a | b).sum()
     return float((a & b).sum() / union) if union else 1.0
+
+
+def _grow(model, state: torch.Tensor, steps: int, genome: torch.Tensor) -> torch.Tensor:
+    """Run ``steps`` updates in which every organism in the batch shares each step's update mask."""
+    for _ in range(steps):
+        fire = (torch.rand_like(state[:1, :1]) <= float(model.fire_rate)).expand(len(state), -1, -1, -1, -1)
+        state = model(state, genome, fire_mask=fire)
+    return state
 
 
 def _changed(a, am, b, bm) -> np.ndarray:
@@ -85,20 +92,22 @@ def detail(session: LabSession, *, source_steps: int, values: tuple[float, ...],
             targets = [make_tree_target(g, 16, session.environment_spec) for *_, g in cases]
             base_target, base_materials = targets[0]
             for fire_seed in FIRE_SEEDS:
-                torch.manual_seed(fire_seed)
                 seed = seed_state(1, 16, layout, dimensions=3, random_seed=fire_seed, device=device)
-                # Fresh growth with each case's genes (from the same seed).
-                fresh, _ = rollout(model, seed.repeat_interleave(len(cases), 0), fresh_steps, genomes)
-                fresh = fresh.cpu().numpy()
-                source, _ = rollout(model, seed, source_steps, base_genes[:1])
+                # Every case in a batch shares each step's update mask, so differences between
+                # cases are gene effects, not growth noise; and the source tree has its own
+                # stream, so it does not depend on how many cases are measured.
+                torch.manual_seed(fire_seed)
+                fresh = _grow(model, seed.repeat_interleave(len(cases), 0), fresh_steps, genomes).cpu().numpy()
+                torch.manual_seed(fire_seed + 1)
+                source = _grow(model, seed, source_steps, base_genes[:1])
                 before = source.cpu().numpy()[0]
                 state = source.repeat_interleave(len(cases), 0)
                 snapshots, done = {}, 0
                 for horizon in sorted(horizons):
-                    state, _ = rollout(model, state, horizon - done, genomes)
+                    state = _grow(model, state, horizon - done, genomes)
                     done = horizon
                     snapshots[horizon] = state.cpu().numpy()
-                undone, _ = rollout(model, state, undo_steps, base_genes)
+                undone = _grow(model, state, undo_steps, base_genes)
                 undone = undone.cpu().numpy()
                 before_occ, before_mat = before[0], before[material].argmax(0)
                 fresh_base_occ, fresh_base_mat = fresh[0, 0], fresh[0, material].argmax(0)

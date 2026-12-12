@@ -9,15 +9,23 @@ import numpy as np
 from ..environment import ENVIRONMENT_CHANNELS, EnvironmentSpec, make_environment_context
 from ..genomes import TreeGenome
 
-TREE_TARGET_VERSION = 8
+TREE_TARGET_VERSION = 9
 # Earlier versions share the model layout, but their pooled targets and
 # validation scores must be rebuilt when training resumes. Version 6 reshaped
 # the conifer into a closed cone of whorls; the other families are unchanged.
 # Version 7 scales radii with grids above 16^3 (size / 16), so larger grids keep
 # the same proportions; targets up to 16^3 are unchanged. Version 8 spaces the
 # conifer's tiers so the trunk shows between them, and keeps the trunk inside the
-# crown; the other families are unchanged.
-TREE_TARGET_COMPATIBLE_VERSIONS = (3, 4, 5, 6, 7, TREE_TARGET_VERSION)
+# crown; the other families are unchanged. Version 9 is the final form of that
+# conifer: its 16^3 shape changed twice during development under version 8, so
+# version-8 scores are not comparable. Its tiers' minimum thickness also scales with
+# grids above 16^3. Known limits: on some genomes a tier more (branch density) adds
+# fewer leaf voxels than it removes by thinning the others, and nearly flat tiers
+# (branch inclination about 0.6) cover one or two layers together.
+TREE_TARGET_COMPATIBLE_VERSIONS = (3, 4, 5, 6, 7, 8, TREE_TARGET_VERSION)
+# The first version whose 16^3 targets equal the current ones, per family: scores
+# measured on an earlier version describe a different task.
+TREE_TARGET_SINCE = {"weeping": 5, "broad_canopy": 5, "branching": 5, "conifer": 9}
 
 
 @lru_cache(maxsize=16)
@@ -122,7 +130,7 @@ def _conifer_crown(
     # trunk carries thicker tiers, as it carries fuller foliage in the other families.
     spacing = (center[0] - top[0]) * (crown_top - crown_base) / max(1, whorls - 1)
     full = (1 + abs(slope) + 1.2 * fullness + 0.3 * sturdiness) * scale
-    thickness = max(1 + abs(slope), min(full, spacing - scale + 0.6 * sturdiness * scale))
+    thickness = max((1 + abs(slope)) * scale, min(full, spacing - scale + 0.6 * sturdiness * scale))
     for index in range(whorls):
         level = index / max(1, whorls - 1)
         fraction = crown_base + (crown_top - crown_base) * level

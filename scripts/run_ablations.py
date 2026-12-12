@@ -91,6 +91,13 @@ def train(run: Path, config: dict, configs: Path) -> None:
 
 def benchmark(run: Path) -> dict:
     path = run / "benchmark.json"
+    if path.is_file():
+        # A report scored before the family's current targets describes a different task.
+        from morphovoxel.targets.targets_3d import TREE_TARGET_SINCE
+        report = json.loads(path.read_text())
+        family = report.get("family") or "weeping"  # reports from before the field were all weeping
+        if (report.get("protocol", {}).get("target_version") or 0) < TREE_TARGET_SINCE[family]:
+            path.rename(path.with_name(f"benchmark_v{report['protocol'].get('target_version')}.json"))
     if not path.is_file():
         subprocess.run([sys.executable, "-m", "morphovoxel.benchmark", str(run / "checkpoints/latest.pt"),
                         "--output", str(path)], cwd=ROOT, check=True)

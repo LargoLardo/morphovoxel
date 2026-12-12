@@ -20,6 +20,7 @@ import torch
 from morphovoxel.genomes import TREE_FAMILIES, TREE_GENE_SPECS, TREE_STYLE_PHASE_SCALE, TreeGenome
 from morphovoxel.lab import LabSession
 from morphovoxel.model_3d import NeuralCA3D
+from morphovoxel.targets.targets_3d import TREE_TARGET_SINCE
 
 ROOT = Path(__file__).resolve().parents[1]
 # Steered, gene-modulated models (configs/tree_family_v3.yaml settings), one per family
@@ -88,6 +89,10 @@ def export_model(run: Path, family: str) -> dict:
     session = LabSession.from_run(run, requested_device="cpu", requested_checkpoint=checkpoint)
     if report and report["sha256"] != session.checkpoint_sha256:
         raise ValueError(f"{run.name}: {checkpoint} changed after benchmark.json was written; re-run the benchmark")
+    scored_on = (report or {}).get("protocol", {}).get("target_version")
+    if report and (scored_on or 0) < TREE_TARGET_SINCE[family]:
+        raise ValueError(f"{run.name}: benchmark.json was scored on target version {scored_on}, but {family} targets "
+                         f"changed in version {TREE_TARGET_SINCE[family]}; train or re-benchmark on the current targets")
     model = session.model
     if not isinstance(model, NeuralCA3D) or model.context_channels:
         raise ValueError(f"{run.name}: the web app runs single-family gene models without environment context")
