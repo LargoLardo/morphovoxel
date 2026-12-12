@@ -152,3 +152,35 @@ def test_prepared_gene_scale_matches_the_per_step_scale():
     assert len(prepared) == 3
     torch.testing.assert_close(partial(model, prepared_conditioning=prepared)(state, genome, fire_mask=fire),
                                model(state, genome, fire_mask=fire))
+
+
+@pytest.mark.parametrize("kind", ["gene", "environment", "family_transition", "unstable"])
+def test_batched_validation_matches_one_case_at_a_time_bit_for_bit(kind):
+    """validate_panel simulates cases with the same phases as one batch on Metal."""
+    from morphovoxel.environment import EnvironmentSpec
+    from morphovoxel.genomes import TreeGenome
+    from morphovoxel.model_3d import NeuralCA3D, TreeFamilyNCA3D
+    from morphovoxel.validation import (ValidationCriteria, build_gene_response_panel, build_transition_panel,
+                                        build_validation_panel, validate_candidate, validate_panel)
+    generator = torch.Generator().manual_seed(9)
+    if kind == "family_transition":
+        model = TreeFamilyNCA3D(13, 16, 15, 0.5, 12)
+        panel = build_transition_panel(style_seeds=(0,), fire_seeds=(3, 4), source_steps=6)[:5]
+    else:
+        model = NeuralCA3D(13, 16, 15, 0.5, 12 if kind == "environment" else 0,
+                           gene_modulation=kind != "environment", steer_style=kind != "environment")
+        panel = build_validation_panel(seed=1, boundary_genes=["height"], random_count=2, interpolation_steps=1,
+                                       mutation_count=1, mutation_strength=.15, archived=(), fire_seeds=(3, 4),
+                                       environments=(EnvironmentSpec(),))
+        panel = panel[:6] + build_gene_response_panel(style_seeds=(0, 970806), fire_seeds=(3, 4))[:5]
+    for parameter in model.parameters():
+        parameter.data.normal_(0, 2.0 if kind == "unstable" else .1, generator=generator)
+    model = model.to("mps")
+    options = dict(layout=StateLayout(materials=4, hidden=8), world_size=12, steps=12, recovery_steps=4,
+                   device="mps", criteria=ValidationCriteria(min_steps=1, min_recovery_steps=1))
+    with torch.random.fork_rng(device_type="mps"):
+        batched = validate_panel(model, panel, **options).trials
+        alone = [validate_candidate(model, case, **options) for case in panel]
+    assert [trial.to_dict() for trial in batched] == [trial.to_dict() for trial in alone]
+    if kind == "unstable":
+        assert any(not trial.metrics["finite_state"] for trial in alone)
