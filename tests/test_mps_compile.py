@@ -184,3 +184,24 @@ def test_batched_validation_matches_one_case_at_a_time_bit_for_bit(kind):
     assert [trial.to_dict() for trial in batched] == [trial.to_dict() for trial in alone]
     if kind == "unstable":
         assert any(not trial.metrics["finite_state"] for trial in alone)
+
+
+@pytest.mark.parametrize("genome_size", [0, 15])
+def test_a_full_validation_batch_steps_like_each_case_alone_at_training_shapes(genome_size):
+    """The premise of batched validation at its batch size, 16^3 and width 64."""
+    from morphovoxel.model_3d import NeuralCA3D
+    from morphovoxel.validation import _VALIDATION_BATCH as count
+    generator = torch.Generator().manual_seed(10)
+    model = NeuralCA3D(13, 64, genome_size, 0.5, 0, gene_modulation=bool(genome_size), steer_style=bool(genome_size))
+    for parameter in model.parameters():
+        parameter.data.normal_(0, .1, generator=generator)
+    model = model.to("mps").eval()
+    alive = torch.rand(count, 1, 16, 16, 16, generator=generator) > .7
+    state = (torch.rand(count, 13, 16, 16, 16, generator=generator) * alive).to("mps")
+    genome = torch.randn(count, genome_size, generator=generator).to("mps") if genome_size else None
+    fire = (torch.rand(count, 1, 16, 16, 16, generator=generator) < .5).to("mps")
+    with torch.inference_mode():
+        together = model(state, genome, fire_mask=fire)
+        alone = torch.cat([model(state[i:i + 1], None if genome is None else genome[i:i + 1], fire_mask=fire[i:i + 1])
+                           for i in range(count)])
+    assert torch.equal(together, alone)
