@@ -108,6 +108,10 @@ class StatePool:
         self, count: int, cursor: int, device: str | torch.device = "cpu", *, include_environments: bool = True,
     ) -> PoolBatch:
         """Cycle through counterfactual pairs, balancing branch/leaf presence."""
+        return self._batch(self.stratified_pair_indices(count, cursor), device, include_environments=include_environments)
+
+    def stratified_pair_indices(self, count: int, cursor: int) -> torch.Tensor:
+        """The entries ``sample_stratified_pairs`` returns, without gathering them."""
         if count < 2 or count % 2 or count > len(self.states) or self.pair_ids is None or self.condition_ids is None:
             raise ValueError("stratified pair sampling needs an even count and paired pool metadata")
         groups: list[tuple[tuple[bool, ...], int, int, torch.Tensor]] = []
@@ -154,7 +158,7 @@ class StatePool:
                 if len(selected) == pair_count:
                     break
             round_index += 1
-        return self._batch(torch.cat(selected), device, include_environments=include_environments)
+        return torch.cat(selected)
 
     def commit(self, batch: PoolBatch, states: torch.Tensor, elapsed: int) -> None:
         if len(states) != len(batch.indices):

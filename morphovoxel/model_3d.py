@@ -6,7 +6,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from .config import resolve_hidden_layers
-from .perception_3d import compiled, mps_training, perceive_3d
+from .perception_3d import _mps_stencil, compiled, mps_training, perceive_3d
 
 
 def _relu_offset(value: torch.Tensor, offset: torch.Tensor) -> torch.Tensor:
@@ -17,11 +17,35 @@ def _relu_offset_scale(value: torch.Tensor, offset: torch.Tensor, scale: torch.T
     return F.relu((value + offset) * scale)
 
 
-def _living_update(state: torch.Tensor, delta: torch.Tensor, fire: torch.Tensor) -> torch.Tensor:
-    before = F.max_pool3d(state[:, :1], 3, stride=1, padding=1) > 0.1
+def _max_pool(values: torch.Tensor) -> torch.Tensor:
+    return F.max_pool3d(values, 3, stride=1, padding=1)
+
+
+def _shifted_max(values: torch.Tensor) -> torch.Tensor:
+    """``_max_pool`` as the maximum of shifted copies along each axis in turn.
+
+    A maximum rounds nothing, so the values are identical. Compiled for Metal this
+    fuses into the living update; the generated max_pool3d kernel alone took longer
+    than the rest of the step's elementwise work.
+    """
+    values = F.pad(values, (1, 1, 1, 1, 1, 1), value=float("-inf"))
+    for axis in (-1, -2, -3):
+        length = values.shape[axis] - 2
+        values = torch.maximum(torch.maximum(values.narrow(axis, 0, length), values.narrow(axis, 1, length)),
+                               values.narrow(axis, 2, length))
+    return values
+
+
+def _living_update(state: torch.Tensor, delta: torch.Tensor, fire: torch.Tensor, neighbourhood_max=_max_pool) -> torch.Tensor:
+    before = neighbourhood_max(state[:, :1]) > 0.1
     updated = state + delta * fire * before
-    alive = before & (F.max_pool3d(updated[:, :1], 3, stride=1, padding=1) > 0.1)
+    alive = before & (neighbourhood_max(updated[:, :1]) > 0.1)
     return updated * alive
+
+
+def _metal_living_update(state: torch.Tensor, delta: torch.Tensor, fire: torch.Tensor) -> torch.Tensor:
+    """The living update as written for compilation: the same values as ``_living_update``."""
+    return _living_update(state, delta, fire, _shifted_max)
 
 
 def _steer(features: torch.Tensor, style: torch.Tensor) -> torch.Tensor:
@@ -40,6 +64,23 @@ def _steer(features: torch.Tensor, style: torch.Tensor) -> torch.Tensor:
     grouped = features.unflatten(1, (-1, 5))
     x, y = grouped[:, :, 1], grouped[:, :, 2]
     return torch.stack((grouped[:, :, 0], cosine * x + sine * y, cosine * y - sine * x, grouped[:, :, 3], grouped[:, :, 4]), 2).flatten(1, 2)
+
+
+def _steered_stencil(state: torch.Tensor, style: torch.Tensor) -> torch.Tensor:
+    return _steer(_mps_stencil(state), style)
+
+
+def _perceive(state: torch.Tensor, style: torch.Tensor | None) -> torch.Tensor:
+    """Perception, turned into the tree's frame when ``style`` is given.
+
+    Training on Metal computes the stencil and the turn in one compiled kernel
+    instead of writing and rereading every feature in between; values are unchanged.
+    """
+    if style is None:
+        return perceive_3d(state)
+    if mps_training(state):
+        return compiled(_steered_stencil)(state, style)
+    return _steer(perceive_3d(state), style)
 
 
 def _blockify(x: torch.Tensor, block: int) -> torch.Tensor:
@@ -66,7 +107,7 @@ def _block_features(state: torch.Tensor, index: torch.Tensor, block: int, style:
 def _block_update(state: torch.Tensor, hidden: torch.Tensor, index: torch.Tensor, fire: torch.Tensor,
                   block: int) -> torch.Tensor:
     delta = hidden.new_zeros(state[:, :1].numel() // block ** 3, state.shape[1], block ** 3)
-    return _living_update(state, _unblockify(delta.index_copy(0, index, hidden), state.shape, block), fire)
+    return _metal_living_update(state, _unblockify(delta.index_copy(0, index, hidden), state.shape, block), fire)
 
 
 def _clamp_state(state: torch.Tensor, limit: float) -> torch.Tensor:
@@ -197,7 +238,14 @@ class NeuralCA3D(nn.Module):
                 raise ValueError("genome must have shape [B, genome_size]")
             inherited = genome.to(context)[:, :, None, None, None].expand(-1, -1, *context.shape[2:])
             context = torch.cat((inherited, context), 1)
-        return self.update[0].prepare_conditioning(context)
+        prepared = self.update[0].prepare_conditioning(context)
+        if self.gene_scale is not None:
+            # Genes are fixed for the rollout, so the gene scale is too: once, not per step.
+            prepared = (*prepared, self._gene_scale(genome.to(context)))
+        return prepared
+
+    def _gene_scale(self, genome: torch.Tensor) -> torch.Tensor:
+        return (1 + self.gene_scale(genome))[..., None, None, None]
 
     def forward(
         self,
@@ -213,14 +261,11 @@ class NeuralCA3D(nn.Module):
         if (self.active_blocks and torch.is_grad_enabled()
                 and all(length % self.active_blocks == 0 for length in state.shape[2:])):
             return self._block_forward(state, genome, context, fire_mask, prepared_conditioning)
-        features = perceive_3d(state)
-        if self.genome_size:
-            if genome is None or genome.shape != (state.shape[0], self.genome_size):
-                raise ValueError("genome must have shape [B, genome_size]")
-            if self.steer_style:
-                features = (compiled(_steer) if mps_training(state) else _steer)(features, genome[:, -2:].to(features))
-            if prepared_conditioning is None:
-                features = torch.cat((features, genome[:, :, None, None, None].expand(-1, -1, *state.shape[2:])), 1)
+        if self.genome_size and (genome is None or genome.shape != (state.shape[0], self.genome_size)):
+            raise ValueError("genome must have shape [B, genome_size]")
+        features = _perceive(state, genome[:, -2:].to(state) if self.steer_style else None)
+        if self.genome_size and prepared_conditioning is None:
+            features = torch.cat((features, genome[:, :, None, None, None].expand(-1, -1, *state.shape[2:])), 1)
         if self.context_channels:
             expected = (state.shape[0], self.context_channels, *state.shape[2:])
             if context is None or context.shape != expected:
@@ -230,7 +275,11 @@ class NeuralCA3D(nn.Module):
         elif context is not None:
             raise ValueError("this model was created without environment context channels")
         mps = mps_training(state)
-        scale = None if self.gene_scale is None else (1 + self.gene_scale(genome.to(features)))[..., None, None, None]
+        scale = None
+        if prepared_conditioning is not None and len(prepared_conditioning) == 3:
+            *prepared_conditioning, scale = prepared_conditioning
+        elif self.gene_scale is not None:
+            scale = self._gene_scale(genome.to(features))
         if prepared_conditioning is None and scale is None:
             delta = self.update(features)
         else:
@@ -250,7 +299,7 @@ class NeuralCA3D(nn.Module):
         fire = torch.rand_like(state[:, :1]) <= self.fire_rate if fire_mask is None else fire_mask
         if fire.shape != state[:, :1].shape:
             raise ValueError("fire_mask must have shape [B,1,D,H,W]")
-        updated = (compiled(_living_update) if mps else _living_update)(state, delta, fire)
+        updated = (compiled(_metal_living_update) if mps else _living_update)(state, delta, fire)
         return updated if self.state_clamp is None else _clamp_state(updated, self.state_clamp)
 
     def _block_forward(self, state, genome, context, fire_mask, prepared_conditioning) -> torch.Tensor:
@@ -281,8 +330,10 @@ class NeuralCA3D(nn.Module):
         style = genome[:, -2:].to(state) if self.steer_style else None
         hidden = (compiled(_block_features) if mps else _block_features)(state, index, block, style)
         first, perceived = self.update[0], self.channels * 5
+        scale = None
         if prepared_conditioning is not None:
-            weight, offset = prepared_conditioning
+            weight, offset, *scale = prepared_conditioning
+            scale = scale[0].flatten(1) if scale else None
             offset = (offset.flatten(2)[organism] if offset.shape[2:] == (1, 1, 1)
                       else _blockify(offset, block).index_select(0, index))
         else:
@@ -296,7 +347,7 @@ class NeuralCA3D(nn.Module):
                 offset = offset + F.conv1d(surroundings, first.weight[:, perceived + self.genome_size:].flatten(2))
         hidden = F.conv1d(hidden, weight.flatten(2)) + offset
         if self.gene_scale is not None:
-            hidden = hidden * (1 + self.gene_scale(genome.to(state)))[organism][..., None]
+            hidden = hidden * (1 + self.gene_scale(genome.to(state)) if scale is None else scale)[organism][..., None]
         for layer in self.update[1:]:
             hidden = F.relu(hidden) if isinstance(layer, nn.ReLU) else F.conv1d(hidden, layer.weight.flatten(2), layer.bias)
         fire = torch.rand_like(state[:, :1]) <= self.fire_rate if fire_mask is None else fire_mask
@@ -399,9 +450,7 @@ class TreeFamilyNCA3D(nn.Module):
             raise ValueError("state must have shape [B,C,D,H,W]")
         if genome is None or genome.shape != (state.shape[0], self.genome_size):
             raise ValueError("genome must have shape [B, genome_size]")
-        features = perceive_3d(state)
-        if self.steer_style:
-            features = (compiled(_steer) if mps_training(state) else _steer)(features, genome[:, -2:].to(features))
+        features = _perceive(state, genome[:, -2:].to(state) if self.steer_style else None)
         if self.context_channels:
             expected = (state.shape[0], self.context_channels, *state.shape[2:])
             if context is None or context.shape != expected:
@@ -424,5 +473,5 @@ class TreeFamilyNCA3D(nn.Module):
         fire = torch.rand_like(state[:, :1]) <= self.fire_rate if fire_mask is None else fire_mask
         if fire.shape != state[:, :1].shape:
             raise ValueError("fire_mask must have shape [B,1,D,H,W]")
-        updated = (compiled(_living_update) if mps else _living_update)(state, delta, fire)
+        updated = (compiled(_metal_living_update) if mps else _living_update)(state, delta, fire)
         return updated if self.state_clamp is None else _clamp_state(updated, self.state_clamp)

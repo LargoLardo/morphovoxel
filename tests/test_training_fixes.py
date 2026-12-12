@@ -643,3 +643,29 @@ def test_active_blocks_train_a_specialist_and_refuse_family_models(small_variati
     assert (run / "checkpoints/latest.pt").is_file()
     with pytest.raises(ValueError, match="not tree_family"):
         TreeFamilyNCA3D(13, 16, 15, 0.5, 0, 4, active_blocks=4)
+
+
+def test_prefetched_replacement_targets_leave_training_unchanged(small_variation, monkeypatch):
+    """The next update's new targets are built on a worker thread from a predicted
+    request; training must match building them when needed, bit for bit."""
+    from morphovoxel.training import trainer as trainer_module
+    config = {**small_variation, "iterations": 6, "fresh_fraction": 0.5}  # one fresh pair per batch of four
+    used = []
+    original_take = trainer_module._ReplacementPrefetch.take
+
+    def counting_take(self, request):
+        before = self.used
+        result = original_take(self, request)
+        used.append(self.used - before)
+        return result
+    monkeypatch.setattr(trainer_module._ReplacementPrefetch, "take", counting_take)
+    prefetched = train({**config, "run_name": "prefetched"})
+    assert sum(used) >= 4  # most updates used the worker's result
+    monkeypatch.setattr(trainer_module._ReplacementPrefetch, "submit", lambda self, request: None)
+    direct = train({**config, "run_name": "direct"})
+    left, right = pd.read_csv(prefetched / "logs.csv"), pd.read_csv(direct / "logs.csv")
+    pd.testing.assert_frame_equal(left, right)
+    first = torch.load(prefetched / "checkpoints/latest.pt", map_location="cpu", weights_only=False)
+    second = torch.load(direct / "checkpoints/latest.pt", map_location="cpu", weights_only=False)
+    assert all(torch.equal(first["model"][key], second["model"][key]) for key in first["model"])
+    assert all(torch.equal(value, second["pool"][key]) for key, value in first["pool"].items())

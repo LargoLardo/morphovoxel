@@ -1,6 +1,7 @@
 """Shared trainer for tree specialists, single-tree gene models, and tree families."""
 from __future__ import annotations
 
+import dataclasses
 import functools
 import json
 import logging
@@ -28,7 +29,7 @@ from ..utils import create_run_directory, metadata, steps_per_second, write_json
 from ..validation import VALIDATION_SCHEMA_VERSION, ValidationCase, ValidationCriteria, build_candidate_panel, build_gene_response_panel, build_gene_transition_panel, build_transition_panel, build_validation_panel, validate_panel, validate_gene_transition_sessions
 from .losses import StateTrajectoryPenalty, _distance_field, changed_voxel_loss, counterfactual_loss, morphology_loss, prepare_morphology_targets, seed_stability_loss
 from .family import curriculum_sampling_options, curriculum_values, family_style_seeds, gene_focus_weights, gene_condition_schedule, sample_counterfactual_family_data, sample_transition_destinations, validate_family_styles
-from .state_pool import StatePool
+from .state_pool import PoolBatch, StatePool
 from .transition import base_reference, family_pool, replay_recipe, replay_sampling_options, retention_panel, retention_metrics, retention_failures, inherit_retention, survival_metrics, survival_settings, transition_rank
 
 LOGGER = logging.getLogger(__name__)
@@ -202,7 +203,7 @@ def _pool_actions(
     reseed = torch.topk(errors, fresh_count).indices if fresh_count else torch.empty(0, dtype=torch.long, device=state.device)
     if damage_fraction <= 0:
         return reseed, reseed.new_empty(0)
-    eligible = (ages >= mature_age) & living & valid_target
+    eligible = (ages.to(state.device) >= mature_age) & living & valid_target
     if len(reseed):
         eligible[reseed] = False
     candidates = torch.nonzero(eligible, as_tuple=False).flatten()
@@ -241,12 +242,22 @@ def _paired_pool_actions(
     )
     if damage_fraction <= 0:
         return reseed, reseed.new_empty(0)
+    return reseed, _paired_damage(state, target, ages, reseed_pairs, damage_fraction, mature_age)
+
+
+def _paired_damage(
+    state: torch.Tensor, target: torch.Tensor, ages: torch.Tensor, reseed_pairs: set[int],
+    damage_fraction: float, mature_age: int,
+) -> torch.Tensor:
+    """The best mature living pairs, excluding ``reseed_pairs``, as adjacent indices."""
+    living = state[:, 0].flatten(1).amax(1) > 0.1
+    valid_target = target.flatten(1).amax(1) > 0.5
     entry_error = torch.nan_to_num(
         (state[:, 0] - target).square().flatten(1).mean(1),
         nan=float("inf"), posinf=float("inf"), neginf=float("inf"),
     )
     pair_error = entry_error.view(-1, 2).amax(1)
-    eligible = (ages.view(-1, 2).amin(1) >= mature_age) & living.view(-1, 2).all(1) & valid_target.view(-1, 2).all(1)
+    eligible = (ages.to(state.device).view(-1, 2).amin(1) >= mature_age) & living.view(-1, 2).all(1) & valid_target.view(-1, 2).all(1)
     if reseed_pairs:
         eligible[list(reseed_pairs)] = False
     candidates = torch.nonzero(eligible, as_tuple=False).flatten()
@@ -254,11 +265,60 @@ def _paired_pool_actions(
     if damage_fraction > 0 and len(candidates) and not damage_count:
         damage_count = 1
     chosen = candidates[torch.argsort(pair_error[candidates])[:damage_count]] if damage_count else candidates[:0]
-    damage = torch.tensor(
+    return torch.tensor(
         [item for pair in chosen.tolist() for item in (pair * 2, pair * 2 + 1)],
         dtype=torch.long, device=state.device,
     )
-    return reseed, damage
+
+
+_DEVICE_FIELDS = ("states", "target_occupancy", "target_distances", "environments", "genomes", "target_materials")
+
+
+def _batch_to_device(batch: PoolBatch, device: torch.device) -> PoolBatch:
+    """Copy the tensors a rollout and its losses read to ``device``, one copy per dtype.
+
+    Each host-to-Metal copy waits for the GPU to finish all queued work, so one copy
+    per field was one full synchronization each. Indices, ages and identities stay on
+    the CPU with the pool they index.
+    """
+    if device.type == "cpu":
+        return batch
+    fields = {name: getattr(batch, name) for name in _DEVICE_FIELDS if getattr(batch, name) is not None}
+    moved = {}
+    for dtype in dict.fromkeys(value.dtype for value in fields.values()):
+        group = [name for name, value in fields.items() if value.dtype == dtype]
+        packed = torch.cat([fields[name].reshape(-1) for name in group]).to(device)
+        for name, part in zip(group, packed.split([fields[name].numel() for name in group])):
+            moved[name] = part.view(fields[name].shape)
+    return dataclasses.replace(batch, **moved)
+
+
+class _ReplacementPrefetch:
+    """Runs sample_counterfactual_family_data for a predicted request on a worker thread.
+
+    The function is deterministic in its arguments, so a result whose request equals
+    the actual one is exactly what calling it then would return; any other request is
+    computed on the spot. Target rasterization is CPU work that otherwise left the GPU
+    idle at the start of every update.
+    """
+
+    def __init__(self):
+        from concurrent.futures import ThreadPoolExecutor
+        self._executor = ThreadPoolExecutor(1, thread_name_prefix="targets")
+        self._pending = None
+        self.used = 0  # requests answered by a prefetched result
+
+    def submit(self, request: dict | None) -> None:
+        self._pending = None if not request else (request, self._executor.submit(sample_counterfactual_family_data, **request))
+
+    def take(self, request: dict):
+        pending, self._pending = self._pending, None
+        if pending is not None and pending[0] == request:
+            self.used += 1
+            return pending[1].result()
+        if pending is not None:
+            pending[1].cancel()
+        return sample_counterfactual_family_data(**request)
 
 
 def _stream_seed(seed: int, purpose: int, step: int, *extra: int) -> int:
@@ -745,6 +805,52 @@ def train(config: dict) -> Path:
         best_score = transition_state["best_rank"][0]
         previous_stage = curriculum_values(start - curriculum_start, curriculum_iterations, config)["curriculum_stage"]
     pair_cursor = (start * accumulation_steps * max(1, batch // 2)) if tree_conditioned else 0
+
+    def replacement_sampling_options(batch_kind: str, curriculum: dict) -> dict:
+        if batch_kind in replay_pools:
+            return rehearsal_sampling_options(batch_kind)
+        options = {"genome_span": curriculum["genome_span"],
+                   "environment_span": curriculum["environment_span"] if context_channels else 0.0,
+                   **curriculum_sampling_options(curriculum, config)}
+        if rehearsal_training:
+            options["neutral_genome"] = TreeGenome.from_dict(recipe.get("neutral_genome", {}))
+        return options
+
+    def replacement_request(conditions: list[int], micro_step: int, options: dict) -> dict:
+        return dict(
+            pair_count=len(conditions), size=size, seed=_stream_seed(seed, 3, micro_step),
+            active_gene_names=active_gene_names, families=trained_families, **options,
+            condition_ids=conditions, minimum_branch_voxels=minimum_branch_voxels,
+            minimum_leaf_voxels=minimum_leaf_voxels, device="cpu",
+        )
+
+    def predicted_replacement(micro_step: int, current_pool, current_indices) -> dict | None:
+        """The replacement request update ``micro_step`` will make if no pair has died.
+
+        Mirrors the batch choice and _paired_pool_actions without drawing random
+        numbers; the update compares its actual request before using the result.
+        """
+        if transition_training or micro_step >= (start + iterations) * accumulation_steps:
+            return None
+        expected = batch * max(0.0, min(1.0, float(config.get("fresh_fraction", 0.25)))) / 2
+        if expected % 1 or not expected:
+            return None  # the fresh pair count would depend on a random draw
+        curriculum = curriculum_values(micro_step // accumulation_steps - curriculum_start, curriculum_iterations, config)
+        rehearsal = rehearsal_training and curriculum.get("curriculum_stage") != "basics"
+        batch_kind = "neutral" if rehearsal and base_rehearsal and micro_step % 4 == 0 else "transition"
+        next_pool = replay_pools.get(batch_kind, pool)
+        if next_pool is None:
+            return None
+        cursor = transition_state["cursors"][batch_kind] if rehearsal_training else pair_cursor
+        indices = next_pool.stratified_pair_indices(batch, cursor)
+        visits = next_pool.refresh_visits[indices]
+        if next_pool is current_pool and current_indices is not None:
+            visits = visits + torch.isin(indices, current_indices)  # this update's commit
+        oldest = torch.argsort(visits.view(-1, 2).amin(1), descending=True, stable=True)[:min(batch // 2, int(expected))]
+        conditions = next_pool.condition_ids[indices][::2][oldest.sort().values].tolist()
+        return replacement_request(conditions, micro_step, replacement_sampling_options(batch_kind, curriculum))
+
+    prefetch = _ReplacementPrefetch() if tree_conditioned else None
     for micro_step in range(start * accumulation_steps, (start + iterations) * accumulation_steps):
         step = micro_step // accumulation_steps
         accumulation_index = micro_step % accumulation_steps
@@ -850,22 +956,21 @@ def train(config: dict) -> Path:
         # asking it to switch again. Base/ordinary variation pools stay separate.
         transition_edit = transition_batch and (current_stage != "gene_transition" or choice >= .75)
         active_pool = replay_pools.get(batch_kind, pool)
-        sampling_options = ({"genome_span": curriculum["genome_span"],
-                             "environment_span": curriculum["environment_span"] if context_channels else 0.0,
-                             **curriculum_sampling_options(curriculum, config)} if tree_conditioned else {})
-        if batch_kind in replay_pools:
-            sampling_options = rehearsal_sampling_options(batch_kind)
-        elif rehearsal_training:
-            sampling_options["neutral_genome"] = TreeGenome.from_dict(recipe.get("neutral_genome", {}))
+        sampling_options = replacement_sampling_options(batch_kind, curriculum) if tree_conditioned else {}
+        # The pool, its bookkeeping and new targets live on the CPU: sample, reseed and
+        # replace there, then copy what the rollout reads to the device in one copy per
+        # dtype (_batch_to_device). Every host-device copy waits for the GPU.
         if active_pool and tree_conditioned:
             cursor = transition_state["cursors"][batch_kind] if rehearsal_training else pair_cursor
-            pool_batch = active_pool.sample_stratified_pairs(batch, cursor, device, include_environments=bool(context_channels))
+            pool_batch = active_pool.sample_stratified_pairs(batch, cursor, "cpu", include_environments=bool(context_channels))
             if rehearsal_training:
                 transition_state["cursors"][batch_kind] += batch // 2
             else:
                 pair_cursor += batch // 2
         else:
-            pool_batch = active_pool.sample(batch, torch.Generator().manual_seed(_stream_seed(seed, 1, micro_step)), device) if active_pool else None
+            pool_batch = active_pool.sample(batch, torch.Generator().manual_seed(_stream_seed(seed, 1, micro_step)), "cpu") if active_pool else None
+            if pool_batch:
+                pool_batch = _batch_to_device(pool_batch, device)
         if pool_batch:
             state = pool_batch.states
             if tree_conditioned:
@@ -884,53 +989,46 @@ def train(config: dict) -> Path:
             fresh_fraction = max(0.0, min(1.0, float(config.get("fresh_fraction", 0.25))))
             if transition_batch and current_stage == "gene_transition":
                 fresh_fraction = float(config.get("transition_fresh_fraction", .0625))
+            damage_fraction, damage_age = float(config.get("damage_probability", 0)), int(config.get("damage_min_age", maximum))
+            seed_noise = float(config.get("seed_noise", 0))
             if tree_conditioned:
                 expected_fresh_pairs = batch * fresh_fraction / 2
                 fresh_pairs = int(expected_fresh_pairs) + int(random.random() < expected_fresh_pairs % 1)
-                reseed, damage = _paired_pool_actions(
-                    state, target, pool_batch.ages, fresh_pairs,
-                    float(config.get("damage_probability", 0)), int(config.get("damage_min_age", maximum)),
+                # Exact on the CPU (maxima, integer ages); damage ranks float errors on the
+                # device below, as before.
+                reseed, _ = _paired_pool_actions(
+                    state, target, pool_batch.ages, fresh_pairs, 0.0, damage_age,
                     refresh_visits=pool_batch.refresh_visits,
                 )
+                reseed_pairs = set((reseed[::2] // 2).tolist())
                 if transition_batch and current_stage == "gene_transition":
                     # Upgrade legacy neutral pairs on their next visit, keeping
                     # correctly labeled evolved states in every other slot.
                     identical = (genomes[::2] == genomes[1::2]).all(1)
                     noops = torch.nonzero(identical.repeat_interleave(2), as_tuple=False).flatten()
                     reseed = torch.unique(torch.cat((reseed, noops)))
-                    damage = damage[~torch.isin(damage, reseed)]
             else:
                 expected_fresh = batch * fresh_fraction
                 fresh = int(expected_fresh) + int(random.random() < expected_fresh % 1)
-                reseed, damage = _pool_actions(
-                    state, target, pool_batch.ages, fresh,
-                    float(config.get("damage_probability", 0)),
-                    int(config.get("damage_min_age", maximum)),
-                )
+                reseed, damage = _pool_actions(state, target, pool_batch.ages, fresh, damage_fraction, damage_age)
             if len(reseed):
                 fresh_count = len(reseed) // 2 if tree_conditioned else len(reseed)
                 fresh_states = seed_state(
                     fresh_count, size, layout, dimensions=3,
-                    seed_size=int(config.get("seed_size", 1)), noise=float(config.get("seed_noise", 0)),
-                    random_seed=_stream_seed(seed, 2, micro_step), device=device,
+                    seed_size=int(config.get("seed_size", 1)), noise=seed_noise,
+                    random_seed=_stream_seed(seed, 2, micro_step),
+                    # Seed noise comes from the device's generator; a plain seed is the same anywhere.
+                    device=device if seed_noise or not tree_conditioned else "cpu",
                 )
                 if tree_conditioned:
-                    fresh_states = fresh_states.repeat_interleave(2, 0)
+                    fresh_states = fresh_states.repeat_interleave(2, 0).to(state.device)
                 state[reseed] = fresh_states
-                pool_batch.ages[reseed] = 0
+                pool_batch.ages[reseed.to(pool_batch.ages.device)] = 0
                 if tree_conditioned:
                     if pool_batch.condition_ids is None or pool_batch.pair_ids is None:
                         raise ValueError("tree-family counterfactual metadata is missing")
                     replacement_conditions = pool_batch.condition_ids[reseed][::2].tolist()
-                    replacement = sample_counterfactual_family_data(
-                        len(replacement_conditions), size, _stream_seed(seed, 3, micro_step),
-                        active_gene_names=active_gene_names, families=trained_families,
-                        **sampling_options,
-                        condition_ids=replacement_conditions,
-                        minimum_branch_voxels=minimum_branch_voxels,
-                        minimum_leaf_voxels=minimum_leaf_voxels,
-                        device=device,
-                    )
+                    replacement = prefetch.take(replacement_request(replacement_conditions, micro_step, sampling_options))
                     genomes[reseed] = replacement.model_genomes
                     target[reseed] = replacement.target_occupancy
                     material[reseed] = replacement.target_materials
@@ -939,7 +1037,7 @@ def train(config: dict) -> Path:
                         context[reseed] = replacement.environments
                     pool_batch.style_seeds[reseed] = replacement.style_seeds
                     if pool_batch.environment_specs is not None:
-                        pool_batch.environment_specs[reseed.cpu()] = replacement.environment_vectors
+                        pool_batch.environment_specs[reseed] = replacement.environment_vectors
                     active_pool.replace_entries(
                         pool_batch.indices[reseed], states=fresh_states, genomes=replacement.model_genomes,
                         target_occupancy=replacement.target_occupancy,
@@ -951,6 +1049,16 @@ def train(config: dict) -> Path:
                         pair_ids=pool_batch.pair_ids[reseed],
                         target_distances=replacement.target_distances,
                     )
+            if tree_conditioned:
+                pool_batch = _batch_to_device(pool_batch, device)
+                state, genomes = pool_batch.states, pool_batch.genomes
+                target, material = pool_batch.target_occupancy, pool_batch.target_materials
+                context = pool_batch.environments if context_channels else None
+                damage = state.new_empty(0, dtype=torch.long)
+                if damage_fraction > 0:
+                    # Reseeded pairs are excluded, so the other entries' errors are as sampled.
+                    damage = _paired_damage(state, target, pool_batch.ages, reseed_pairs, damage_fraction, damage_age)
+                    damage = damage[~torch.isin(damage, reseed.to(damage.device))]
             if len(damage):
                 from ..damage import damage_3d
                 groups = damage.view(-1, 2).tolist() if tree_conditioned else [[index] for index in damage.tolist()]
@@ -1066,10 +1174,11 @@ def train(config: dict) -> Path:
             )
             loss = loss + seed_stability_weight * components["seed_stability"]
         if rehearsal_active:
-            components["transition_fraction"] = loss.new_tensor(float(transition_edit))
-            components["transition_hold_fraction"] = loss.new_tensor(float(transition_batch and not transition_edit))
-            components["neutral_rehearsal_fraction"] = loss.new_tensor(float(batch_kind == "neutral"))
-            components["variation_rehearsal_fraction"] = loss.new_tensor(float(batch_kind == "variation"))
+            # new_full fills on the device; new_tensor would copy from the host and wait for the GPU.
+            components["transition_fraction"] = loss.new_full((), float(transition_edit))
+            components["transition_hold_fraction"] = loss.new_full((), float(transition_batch and not transition_edit))
+            components["neutral_rehearsal_fraction"] = loss.new_full((), float(batch_kind == "neutral"))
+            components["variation_rehearsal_fraction"] = loss.new_full((), float(batch_kind == "variation"))
         if preview_started is not None:
             total_steps = steps + persistence_steps
             write_live_preview(
@@ -1077,15 +1186,21 @@ def train(config: dict) -> Path:
                 phase="training", iteration=step + 1, step=total_steps, total_steps=total_steps,
                 steps_per_second=steps_per_second(total_steps, preview_started),
             )
-        if not torch.isfinite(loss):
-            save_checkpoint(run / "checkpoints" / "nan.pt", model, optimizer, step=step, config=config)
-            raise FloatingPointError(f"non-finite training loss at step {step}")
         (loss / accumulation_steps).backward()
+        if prefetch is not None:
+            # Build the next update's new targets on the CPU while the GPU runs this one.
+            prefetch.submit(predicted_replacement(micro_step + 1, active_pool, pool_batch.indices if pool_batch else None))
         accumulated_loss = accumulated_loss + loss.detach()
         for name, value in components.items():
             accumulated_components[name] = accumulated_components.get(name, 0.0) + value.detach()
         if optimizer_update:
             torch.nn.utils.clip_grad_norm_(model.parameters(), float(config.get("gradient_clip", 1.0)))
+        # Checked once the backward is queued, so the GPU never waits for this read;
+        # weights and optimizer state are still those before the update.
+        if not torch.isfinite(loss):
+            save_checkpoint(run / "checkpoints" / "nan.pt", model, optimizer, step=step, config=config)
+            raise FloatingPointError(f"non-finite training loss at step {step}")
+        if optimizer_update:
             optimizer.step()
             if scheduler:
                 scheduler.step()
@@ -1094,7 +1209,7 @@ def train(config: dict) -> Path:
             pool_state = transition_source if preserve_source else committed_state
             if neighbor is not None:
                 pool_state = pool_state[neighbor]
-                pool_batch.ages = pool_batch.ages[neighbor]
+                pool_batch.ages = pool_batch.ages[torch.arange(len(pool_batch.ages)) ^ 1]
             pool_state = pool_state.detach().repeat_interleave(2, 0) if basic_batch else pool_state
             active_pool.commit(pool_batch, pool_state, 0 if preserve_source else steps + persistence_steps)
         final_state = committed_state

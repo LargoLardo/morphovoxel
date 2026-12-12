@@ -1,6 +1,7 @@
 """Deterministic long-horizon validation for 3D tree organisms."""
 from __future__ import annotations
 
+import functools
 import math
 from dataclasses import asdict, dataclass
 from typing import Callable, Iterable, Literal, Mapping, Sequence
@@ -11,6 +12,7 @@ import torch
 from .damage import damage_3d
 from .environment import ENVIRONMENT_CHANNELS, EnvironmentSpec, environment_context_batch
 from .genomes import FAMILY_GENE_NAMES, TREE_FAMILIES, TREE_GENE_SPECS, TreeGenome, tree_genome_tensor
+from .model_3d import TreeFamilyNCA3D
 from .metrics import connected_components, material_accuracy, morphology_metrics, recovery_metrics, threshold_iou
 from .random_utils import fork_rng
 from .rollout import rollout
@@ -534,6 +536,149 @@ def validate_gene_transition_sessions(
             "steps_per_edit": steps, "trials": rows}
 
 
+@dataclass
+class _CaseRollouts:
+    """One validation case's states, each with a batch dimension of one."""
+    mature: torch.Tensor
+    final: torch.Tensor
+    damaged: torch.Tensor
+    removed: torch.Tensor
+    recovered: torch.Tensor
+    source_state: torch.Tensor | None = None
+    comparison_state: torch.Tensor | None = None
+
+
+def _check_trial_settings(world_size: int, steps: int, recovery_steps: int) -> None:
+    if world_size < 12 or steps < 1 or recovery_steps < 1:
+        raise ValueError("tree validation requires world_size >= 12 and positive step counts")
+
+
+def _seeded_rollout(model, state, steps, genome, context, generators) -> torch.Tensor:
+    """``rollout`` for a batch of independent cases, each drawing fire masks from its own
+    generator: case i sees exactly the masks it would see alone after
+    ``torch.manual_seed(seed_i)``, as validate_candidate runs it."""
+    fire_rate = model.fire_rate
+    if isinstance(model, TreeFamilyNCA3D) and steps:
+        model = functools.partial(model, prepared_genome=model.prepare_genome(genome))
+    shape = (1, 1, *state.shape[2:])
+    for _ in range(steps):
+        fire = torch.cat([torch.rand(shape, generator=generator, device=state.device) for generator in generators]) <= fire_rate
+        state = model(state, genome, context, fire_mask=fire) if context is not None else model(state, genome, fire_mask=fire)
+    return state
+
+
+def _simulate_together(model, cases, *, layout, world_size, steps, recovery_steps, seed_size, device) -> list[_CaseRollouts]:
+    """validate_candidate's rollouts for cases that share their phases, as one batch.
+
+    On Metal a batched no-gradient step equals each case's batch-of-one step bit for
+    bit, and per-case generators reproduce each case's fire masks, so every case gets
+    exactly the states it gets alone, for a fraction of the kernel launches (validation
+    at batch one is bound by launching kernels, not by arithmetic).
+    """
+    count = len(cases)
+    inputs = [_model_inputs(model, case, world_size, device) for case in cases]
+    genome = torch.cat([value for value, _ in inputs]) if inputs[0][0] is not None else None
+    context = torch.cat([value for _, value in inputs]) if inputs[0][1] is not None else None
+    state = seed_state(count, world_size, layout, dimensions=3, seed_size=seed_size, device=device)
+    late_steps = min(128, max(1, steps // 2))
+    seeds = [case.fire_seed for case in cases]
+    generators = [torch.Generator(device=device).manual_seed(seed) for seed in seeds]
+    comparison_state = source_state = None
+    if cases[0].comparison_genome is not None:
+        if genome is None:
+            raise ValueError("gene response validation requires a gene-conditioned model")
+        # Identical fire masks for the comparison: a fresh generator per case.
+        comparison_state = _seeded_rollout(
+            model, state.clone(), steps, tree_genome_tensor([case.comparison_genome for case in cases], device=device),
+            context, [torch.Generator(device=device).manual_seed(seed) for seed in seeds])
+    if cases[0].source_genome is not None:
+        if genome is None:
+            raise ValueError("transition validation requires a tree-family model")
+        state = source_state = _seeded_rollout(
+            model, state, cases[0].source_steps, tree_genome_tensor([case.source_genome for case in cases], device=device),
+            context, generators)
+    mature = _seeded_rollout(model, state, steps - late_steps, genome, context, generators)
+    finite = torch.isfinite(mature).flatten(1).all(1)
+    # A non-finite case stops where validate_candidate stops; running its later steps
+    # anyway changes no other case (each draws from its own generator).
+    final = torch.where(finite[:, None, None, None, None], _seeded_rollout(model, mature, late_steps, genome, context, generators), mature)
+    finite = torch.isfinite(final).flatten(1).all(1).tolist()
+    damage_kinds = ("sphere", "cuboid", "top", "dropout")
+    damaged, removed = [], []
+    for index, (case, alive) in enumerate(zip(cases, finite)):
+        if alive:
+            # A quarter of the tree itself: at grid scale, "top" missed the tree and spheres erased most of it.
+            value, mask = damage_3d(final[index:index + 1], 0.25, damage_kinds[case.fire_seed % len(damage_kinds)], case.fire_seed,
+                                    scale="organism")
+        else:
+            value, mask = final[index:index + 1], torch.zeros(final.shape[-3:], dtype=torch.bool, device=device)
+        damaged.append(value)
+        removed.append(mask)
+    damaged = torch.cat(damaged)
+    recovered = _seeded_rollout(model, damaged, recovery_steps, genome, context, generators)
+    return [
+        _CaseRollouts(
+            mature[index:index + 1], final[index:index + 1], damaged[index:index + 1], removed[index],
+            recovered[index:index + 1] if alive else final[index:index + 1],
+            None if source_state is None else source_state[index:index + 1],
+            None if comparison_state is None else comparison_state[index:index + 1],
+        )
+        for index, alive in enumerate(finite)
+    ]
+
+
+def _simulate_alone(model, case, *, layout, world_size, steps, recovery_steps, seed_size, device) -> _CaseRollouts:
+    genome, context = _model_inputs(model, case, world_size, device)
+    state = seed_state(1, world_size, layout, dimensions=3, seed_size=seed_size, random_seed=case.fire_seed, device=device)
+    late_steps = min(128, max(1, steps // 2))
+    mature_steps = steps - late_steps
+    source_state = comparison_state = None
+    torch.manual_seed(case.fire_seed)
+    if device.type == "cuda":
+        torch.cuda.manual_seed_all(case.fire_seed)
+    if case.comparison_genome is not None:
+        if genome is None:
+            raise ValueError("gene response validation requires a gene-conditioned model")
+        # Independent seedlings see identical fire masks. Restore RNG
+        # before the main rollout so growth noise cannot fake a response.
+        with fork_rng(device):
+            comparison_state, _ = rollout(
+                model, state.clone(), steps,
+                tree_genome_tensor((case.comparison_genome,), device=device), context=context,
+            )
+    if case.source_genome is not None:
+        if genome is None:
+            raise ValueError("transition validation requires a tree-family model")
+        source_genome = tree_genome_tensor((case.source_genome,), device=device)
+        state, _ = rollout(model, state, case.source_steps, source_genome, context=context)
+        source_state = state
+    mature, _ = rollout(model, state, mature_steps, genome, context=context)
+    final, _ = rollout(model, mature, late_steps, genome, context=context) if bool(torch.isfinite(mature).all()) else (mature, [])
+    if bool(torch.isfinite(final).all()):
+        damage_kinds = ("sphere", "cuboid", "top", "dropout")
+        # A quarter of the tree itself: at grid scale, "top" missed the tree and spheres erased most of it.
+        damaged, removed = damage_3d(final, 0.25, damage_kinds[case.fire_seed % len(damage_kinds)], case.fire_seed,
+                                     scale="organism")
+        recovered, _ = rollout(model, damaged, recovery_steps, genome, context=context)
+    else:
+        damaged = recovered = final
+        removed = torch.zeros(final.shape[-3:], dtype=torch.bool, device=device)
+    return _CaseRollouts(mature, final, damaged, removed, recovered, source_state, comparison_state)
+
+
+def _simulate(model, cases, *, device, **options) -> list[_CaseRollouts]:
+    """No-gradient rollouts for each case, batched on Metal (see _simulate_together)."""
+    was_training = bool(model.training)
+    model.eval()
+    try:
+        with torch.inference_mode(), fork_rng(device):
+            if device.type != "mps" or len(cases) == 1:
+                return [_simulate_alone(model, case, device=device, **options) for case in cases]
+            return _simulate_together(model, cases, device=device, **options)
+    finally:
+        model.train(was_training)
+
+
 def validate_candidate(
     model,
     case: ValidationCase,
@@ -547,56 +692,25 @@ def validate_candidate(
     criteria: ValidationCriteria = ValidationCriteria(),
 ) -> ValidationTrial:
     """Run one no-gradient growth, persistence, damage, and recovery trial."""
-    if world_size < 12 or steps < 1 or recovery_steps < 1:
-        raise ValueError("tree validation requires world_size >= 12 and positive step counts")
+    _check_trial_settings(world_size, steps, recovery_steps)
     run_device = _infer_device(model, device)
-    genome, context = _model_inputs(model, case, world_size, run_device)
+    rollouts, = _simulate(model, (case,), layout=layout, world_size=world_size, steps=steps,
+                          recovery_steps=recovery_steps, seed_size=seed_size, device=run_device)
+    return _score_trial(case, rollouts, layout=layout, world_size=world_size, steps=steps,
+                        recovery_steps=recovery_steps, device=run_device, criteria=criteria)
+
+
+def _score_trial(case, rollouts: _CaseRollouts, *, layout, world_size, steps, recovery_steps, device, criteria) -> ValidationTrial:
+    run_device = device
     target_np, target_material_np = make_tree_target(case.genome, world_size, case.environment)
     target = torch.as_tensor(target_np, device=run_device)
     target_material = torch.as_tensor(target_material_np, device=run_device, dtype=torch.long)
-    state = seed_state(1, world_size, layout, dimensions=3, seed_size=seed_size, random_seed=case.fire_seed, device=run_device)
-    late_steps = min(128, max(1, steps // 2))
-    mature_steps = steps - late_steps
-    was_training = bool(model.training)
-    model.eval()
-    source_state = comparison_state = None
+    mature, final, damaged, removed, recovered = rollouts.mature, rollouts.final, rollouts.damaged, rollouts.removed, rollouts.recovered
+    source_state, comparison_state = rollouts.source_state, rollouts.comparison_state
     source_iou = None
-    try:
-        with torch.inference_mode(), fork_rng(run_device):
-            torch.manual_seed(case.fire_seed)
-            if run_device.type == "cuda":
-                torch.cuda.manual_seed_all(case.fire_seed)
-            if case.comparison_genome is not None:
-                if genome is None:
-                    raise ValueError("gene response validation requires a gene-conditioned model")
-                # Independent seedlings see identical fire masks. Restore RNG
-                # before the main rollout so growth noise cannot fake a response.
-                with fork_rng(run_device):
-                    comparison_state, _ = rollout(
-                        model, state.clone(), steps,
-                        tree_genome_tensor((case.comparison_genome,), device=run_device), context=context,
-                    )
-            if case.source_genome is not None:
-                if genome is None:
-                    raise ValueError("transition validation requires a tree-family model")
-                source_genome = tree_genome_tensor((case.source_genome,), device=run_device)
-                state, _ = rollout(model, state, case.source_steps, source_genome, context=context)
-                source_state = state
-                source_target, source_material = make_tree_target(case.source_genome, world_size, case.environment)
-                source_iou = threshold_iou(state[0, layout.occupancy], torch.as_tensor(source_target, device=run_device))
-            mature, _ = rollout(model, state, mature_steps, genome, context=context)
-            final, _ = rollout(model, mature, late_steps, genome, context=context) if bool(torch.isfinite(mature).all()) else (mature, [])
-            if bool(torch.isfinite(final).all()):
-                damage_kinds = ("sphere", "cuboid", "top", "dropout")
-                # A quarter of the tree itself: at grid scale, "top" missed the tree and spheres erased most of it.
-                damaged, removed = damage_3d(final, 0.25, damage_kinds[case.fire_seed % len(damage_kinds)], case.fire_seed,
-                                             scale="organism")
-                recovered, _ = rollout(model, damaged, recovery_steps, genome, context=context)
-            else:
-                damaged = recovered = final
-                removed = torch.zeros(final.shape[-3:], dtype=torch.bool, device=run_device)
-    finally:
-        model.train(was_training)
+    if source_state is not None:
+        source_target, source_material = make_tree_target(case.source_genome, world_size, case.environment)
+        source_iou = threshold_iou(source_state[0, layout.occupancy], torch.as_tensor(source_target, device=run_device))
 
     occupancy = final[0, layout.occupancy]
     mature_occupancy = mature[0, layout.occupancy]
@@ -742,16 +856,33 @@ def validate_panel(
     cases = tuple(panel)
     if not cases:
         raise ValueError("validation panel cannot be empty")
+    _check_trial_settings(world_size, steps, recovery_steps)
+    run_device = _infer_device(model, device)
+    # Cases with the same phases simulate together (same states as one at a time).
+    groups: dict[tuple, list[int]] = {}
+    for index, case in enumerate(cases):
+        key = (case.comparison_genome is not None, case.source_genome is not None, case.source_steps)
+        groups.setdefault(key, []).append(index)
+    rollouts: dict[int, _CaseRollouts] = {}
+    for indices in groups.values():
+        for chunk in range(0, len(indices), _VALIDATION_BATCH):
+            members = indices[chunk:chunk + _VALIDATION_BATCH]
+            simulated = _simulate(model, [cases[index] for index in members], layout=layout, world_size=world_size,
+                                  steps=steps, recovery_steps=recovery_steps, seed_size=seed_size, device=run_device)
+            rollouts.update(zip(members, simulated))
     trials = []
-    for index, case in enumerate(cases, 1):
-        trial = validate_candidate(
-            model, case, layout=layout, world_size=world_size, steps=steps,
-            recovery_steps=recovery_steps, seed_size=seed_size, device=device, criteria=criteria,
-        )
+    for index, case in enumerate(cases):
+        trial = _score_trial(case, rollouts.pop(index), layout=layout, world_size=world_size, steps=steps,
+                             recovery_steps=recovery_steps, device=run_device, criteria=criteria)
         trials.append(trial)
         if on_trial is not None:
-            on_trial(index, len(cases), trial)
+            on_trial(index + 1, len(cases), trial)
     return ValidationReport(tuple(trials), criteria, aggregation, low_percentile)
+
+
+# Cases per batched validation rollout. Up to 16, a batched Metal step matched each
+# case alone bit for bit (tests check it); from 24 the convolution rounds differently.
+_VALIDATION_BATCH = 16
 
 
 def seed_survival(
