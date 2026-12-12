@@ -41,6 +41,10 @@ ARMS = {
                "transition_batch_mix": {"neutral": .2, "variation": .4, "hold": .15, "edit": .25}},
     # A second 64-unit layer inserted as the identity (starts as the website rule), then edits.
     "gt_deep": {"family_curriculum": "gene_transition", "hidden_layers": [64, 64], "deepen_initialization": True},
+    # gt_lowlr with varied rehearsal trees that live ~4x longer (reseeded 1 in 16 visits, not 1 in 4),
+    # so fresh-grown varied trees are also trained to hold their shape at late ages.
+    "gt_lowlr_old": {"family_curriculum": "gene_transition", "learning_rate": 1e-4,
+                     "transition_variation_fresh_fraction": .0625},
 }
 
 

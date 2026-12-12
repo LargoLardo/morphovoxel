@@ -94,3 +94,19 @@ def test_a_gene_model_deepens_to_exactly_its_rule(tmp_path):
     with pytest.raises(Exception):  # without deepening, the layers must match
         initialize_tree_family(path, NeuralCA3D(layout.channels, 8, TreeGenome.model_size(), .5, 0, hidden_layers=[8, 8],
                                                 gene_modulation=True, steer_style=True))
+
+
+def test_variation_rehearsal_can_keep_older_trees(tmp_path, monkeypatch):
+    reseeded = []
+    original = trainer._paired_pool_actions
+
+    def observed(state, target, ages, fresh_pairs, *args, **kwargs):
+        reseeded.append(fresh_pairs)
+        return original(state, target, ages, fresh_pairs, *args, **kwargs)
+    monkeypatch.setattr(trainer, "_paired_pool_actions", observed)
+    monkeypatch.setattr(trainer.random, "random", lambda: .3)  # a variation-rehearsal batch, and no rounding up
+    train(_config(tmp_path, transition_variation_fresh_fraction=0., fresh_fraction=1.))
+    train(_config(tmp_path, run_name="default", fresh_fraction=1.))
+    assert reseeded == [0, 4]  # four pairs reseeded at the ordinary fraction, none at zero
+    with pytest.raises(ValueError, match="transition_variation_fresh_fraction"):
+        train(_config(tmp_path, run_name="bad", transition_variation_fresh_fraction=1.5))

@@ -583,6 +583,14 @@ def train(config: dict) -> Path:
     elif config.get("transition_batch_mix") is not None or config.get("transition_edit_rollout_steps") is not None \
             or config.get("transition_edit_persistence_steps") is not None:
         raise ValueError("transition_batch_mix and transition_edit_* horizons require the gene_transition curriculum")
+    # Gene transitions: reseed share of the variation-rehearsal pool (default fresh_fraction).
+    variation_fresh_fraction = config.get("transition_variation_fresh_fraction")
+    if variation_fresh_fraction is not None:
+        if config.get("family_curriculum") != "gene_transition":
+            raise ValueError("transition_variation_fresh_fraction requires the gene_transition curriculum")
+        variation_fresh_fraction = float(variation_fresh_fraction)
+        if not 0 <= variation_fresh_fraction <= 1:
+            raise ValueError("transition_variation_fresh_fraction must be within [0, 1]")
     edit_minimum, edit_maximum = _step_range(config.get("transition_edit_rollout_steps"), (minimum, maximum))
     edit_persistence = _step_range(config.get("transition_edit_persistence_steps"), (persistence_minimum, persistence_maximum))
     configured_horizon_limit = config.get("differentiable_step_limit")
@@ -915,6 +923,9 @@ def train(config: dict) -> Path:
             fresh_fraction = max(0.0, min(1.0, float(config.get("fresh_fraction", 0.25))))
             if transition_batch and current_stage == "gene_transition":
                 fresh_fraction = float(config.get("transition_fresh_fraction", .0625))
+            elif batch_kind == "variation" and current_stage == "gene_transition" and variation_fresh_fraction is not None:
+                # Older varied trees: practise holding a grown shape, not only growing it.
+                fresh_fraction = variation_fresh_fraction
             if tree_conditioned:
                 expected_fresh_pairs = batch * fresh_fraction / 2
                 fresh_pairs = int(expected_fresh_pairs) + int(random.random() < expected_fresh_pairs % 1)
