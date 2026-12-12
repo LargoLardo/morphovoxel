@@ -59,6 +59,7 @@ const app = {
   backend: chosenBackend(),
   support: null,
   worlds: {},
+  editWorlds: {},
   world: null,
   choosing: 0,
   token: 0,
@@ -219,13 +220,43 @@ function configure(world) {
   world.setOrientation((app.facing * Math.PI) / 180);
 }
 
-function worldFor(family) {
-  app.worlds[family] ??= createWorld(app.manifest, app.manifest.models[family], { seed: app.seed, backend: app.backend })
+// Each tree has a growth network and may have an edit network of the same shape, trained
+// on gene changes to grown trees. A tree grows from a seed with the first and remodels with
+// the second: the growth network barely remodels, and the edit network grows worse trees.
+const modelFor = (family, role) => (role === 'edit' ? app.manifest.models[family].edit : app.manifest.models[family]);
+
+function startWorld(family, role) {
+  return createWorld(app.manifest, modelFor(family, role), { seed: app.seed, backend: app.backend })
     .then((world) => {
+      world.role = role;
       world.onFallback = () => fellBack(world);
       return world;
     });
+}
+
+function worldFor(family) {
+  app.worlds[family] ??= startWorld(family, 'grow');
   return app.worlds[family];
+}
+
+function editWorldFor(family) {
+  app.editWorlds[family] ??= startWorld(family, 'edit');
+  return app.editWorlds[family];
+}
+
+// Hand the current tree, its step count and update order to the other network.
+async function switchNetwork(role) {
+  if ((app.world.role ?? 'grow') === role || (role === 'edit' && !app.manifest.models[app.family].edit)) return;
+  const ticket = ++app.choosing;
+  const next = await (role === 'edit' ? editWorldFor(app.family) : worldFor(app.family));
+  const current = app.world;
+  await current.idle();
+  await next.idle();
+  if (ticket !== app.choosing) return;
+  next.adopt(current);
+  app.world = next;
+  app.token += 1;
+  showCompute();
 }
 
 // Make `family` current. Resolves false if a later choice overtook this one.
@@ -258,6 +289,7 @@ async function edit(change) {
 
 async function plant({ newSeed = false } = {}) {
   if (newSeed) app.seed = randomSeed();
+  await switchNetwork('grow');
   await edit((world) => {
     world.reseed(app.seed);
     configure(world);
@@ -272,6 +304,7 @@ async function plant({ newSeed = false } = {}) {
 
 async function applyGenes() {
   if (app.geneMode === 'remodel' && app.world.steps > 0 && app.phase !== 'died') {
+    await switchNetwork('edit');
     await edit(configure);
     setPhase('remodeling');
     setPlaying(true);
@@ -392,15 +425,18 @@ async function setBackend(choice) {
     // Private windows may refuse storage; the choice still holds for this visit.
   }
   const ticket = ++app.choosing;
-  const fresh = await createWorld(app.manifest, app.manifest.models[app.family], { seed: app.seed, backend: choice });
+  const role = app.world.role ?? 'grow';
+  const fresh = await createWorld(app.manifest, modelFor(app.family, role), { seed: app.seed, backend: choice });
+  fresh.role = role;
   fresh.onFallback = () => fellBack(fresh);
   const old = app.world;
   await old.idle();
   if (ticket !== app.choosing) return fresh.destroy();
   // Carry the tree, its step count and its update order across, so growth continues.
   fresh.adopt(old);
-  const stale = Object.values(app.worlds);
-  app.worlds = { [app.family]: Promise.resolve(fresh) };
+  const stale = [...Object.values(app.worlds), ...Object.values(app.editWorlds)];
+  app.worlds = role === 'grow' ? { [app.family]: Promise.resolve(fresh) } : {};
+  app.editWorlds = role === 'edit' ? { [app.family]: Promise.resolve(fresh) } : {};
   app.world = fresh;
   app.token += 1;
   for (const promise of stale) promise.then((world) => world.destroy());
@@ -825,6 +861,9 @@ function describeModel() {
     facts.push(['Shape match', bench.base_iou.toFixed(2)]);
     facts.push(['Gene response', `${bench.gene_response.toFixed(2)} (goal 0.70)`]);
     facts.push(['Seeds that died', `${bench.dead} of ${bench.growths}`]);
+  }
+  if (model.edit?.live_edit != null) {
+    facts.push(['Remodelling', `${model.edit.live_edit.toFixed(2)} of changed voxels right (goal 0.70), with its edit network`]);
   }
   $('model-facts').replaceChildren(...facts.flatMap(([term, value]) => {
     const dt = document.createElement('dt');
