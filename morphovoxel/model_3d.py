@@ -5,6 +5,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from . import metal_fused as _metal_fused  # metal_fused: opt-in kernels, see that module
 from .config import resolve_hidden_layers
 from .perception_3d import _mps_stencil, compiled, mps_training, perceive_3d
 
@@ -274,6 +275,13 @@ class NeuralCA3D(nn.Module):
                 features = torch.cat((features, context.to(features)), 1)
         elif context is not None:
             raise ValueError("this model was created without environment context channels")
+        if _metal_fused.applies(self, state, prepared_conditioning):  # metal_fused
+            fire = torch.rand_like(state[:, :1]) <= self.fire_rate if fire_mask is None else fire_mask  # metal_fused
+            fused = _metal_fused.delta(self, state, features, fire, prepared_conditioning)  # metal_fused
+            if fused is not None:  # metal_fused
+                updated = compiled(_metal_living_update)(state, fused, fire)  # metal_fused
+                return updated if self.state_clamp is None else _clamp_state(updated, self.state_clamp)  # metal_fused
+            fire_mask = fire  # metal_fused: after a failure, the standard path reuses the drawn mask
         mps = mps_training(state)
         scale = None
         if prepared_conditioning is not None and len(prepared_conditioning) == 3:
