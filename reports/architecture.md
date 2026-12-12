@@ -8,6 +8,11 @@ tables below to `runs/ARCHITECTURE/summary.md`. Single-seed results: intervals a
 paired bootstrap 95% intervals over benchmark cases, so they cover case-to-case
 spread, not seed-to-seed spread.
 
+The later sections cover the website models built from these results: [two networks per
+tree](#two-networks-per-tree), for live remodelling, and the [final website
+models](#final-website-models) (48,000 updates per family), followed by a preliminary
+[capacity test](#capacity-memory-channels-and-width-preliminary).
+
 ## What changed and why
 
 **Diagnosis.** In style 42 the published model's gene-variant trees scored IoU .594,
@@ -94,6 +99,262 @@ No arm left a dead case. Differences from `current`, paired over benchmark cases
 - **Gradient clip 5 or 20, and pair weight 3**, trade measures against each other
   within about the noise of `steered`. Pair weight 3 has the highest gene response
   (.483) but a weaker worst tree (.201).
+
+## Two networks per tree
+
+**Result.** One network cannot both grow good trees from a seed and remodel grown trees
+when their genes change. Two networks of the same shape can:
+
+- the gene model grows the tree from a seed;
+- an edit model takes over the first time genes change on a grown tree.
+
+Together they keep the gene model's fresh growth and remodel slightly better than the edit
+model alone, in every family. The website now ships both networks per tree, and switches
+between them.
+
+**The problem.** Edit training (`gene_transition`) teaches a network to remodel a grown
+tree, but it costs fresh growth (see "Choosing the edit fine-tune" below). Six variants
+of the fine-tune tried to remove that cost:
+
+- the learning rate, constant or cosine (and a lower one);
+- restarts in variation batches;
+- a warmup.
+
+All ended at the same balance. In the 48,000-update models the cost is .07–.29 mean IoU
+(table below), and broad canopy's edit model also loses 41 of 140 fresh growths. This is a
+capacity limit of a network with 8 memory channels per voxel and about 11,000 weights, not
+a tuning problem.
+
+**The idea.** The two jobs happen at different times. A tree is grown from a seed first;
+remodelling only starts once someone changes a gene. So each job can have its own network:
+
+- the gene model grows the tree;
+- the edit model is swapped in when genes change on a grown tree, inheriting the grown
+  state, step count and update order.
+
+Both networks have the same shape, steering and gene scale, so the swap needs no
+conversion. The edit model was fine-tuned from the gene model, so it reads the gene
+model's hidden channels the same way.
+
+**Measurement.** `final/handoff.py` (scratch) runs `scripts/live_eval.py`'s measurement
+unchanged, except for which network runs each phase:
+- the gene model grows the fresh trees and the 512-step source tree;
+- the edit model runs every step after the edit, and the undo.
+
+Same styles, fire seeds, shared update masks, edits (each shape gene to ±1 and ±.5) and
+horizons as the single-network numbers.
+
+Live edit is accuracy on the voxels whose target changes, 1,024 steps after the edit.
+Fresh IoU is the benchmark's mean shape IoU:
+
+| Family | Doing nothing | Gene model | Edit model | **Both** | Fresh IoU, both (gene model) | Fresh IoU, edit model | Dead fresh growths, both / edit |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Weeping | .112 | .157 | .601 | **.608** | **.698** | .530 | 0 / 2 |
+| Conifer | .003 | .034 | .742 | **.763** | **.837** | .698 | 0 / 2 |
+| Broad canopy | .093 | | .601 | **.623** | **.718** | .432 | 4 / 41 |
+| Branching | .091 | .163 | .593 | **.606** | **.664** | .597 | 19 / 4 |
+
+(The 16,000-update weeping prep models showed the same: both .555 live and .652 fresh,
+against .532 and .514 for the edit model alone.)
+
+- **The handoff is clean.** With both networks, live edits are .007–.022 better than with
+  the edit model growing its own source tree. Undo (genes back to base) is equal or better
+  (.66–.89 IoU to the base target).
+- **Edits settle fast.** Accuracy reaches its plateau 64–256 steps after the change
+  (conifer: .42 at 16 steps, .77 at 64, .76 at 1,024).
+- **Conifer passes the .70 live-edit goal on this measure** (.763). The others reach
+  about .61. Additions are the hardest part of an edit in weeping and broad canopy (.52
+  and .50 of added voxels right, against .63 and .67 of removed ones).
+- **Branching is the one family where the edit model's fresh growth dies less** (4 dead
+  against 19). Its gene model has a fragile style (17 of 19 deaths in one style and fire
+  seed).
+
+**In the app.** `scripts/export_web.py` writes format 3: each family's model may carry
+`edit`, a second network that must have the same layers, steering, gene scale and fire
+rate (tested). It also carries the two-network live-edit score.
+
+`web/src/main.js` keeps a growth world and an edit world per family. Remodel mode
+switches to the edit world with `adopt` (the same handoff used when switching between
+the GPU and CPU). Planting a new tree switches back. In Chrome, remodelling a grown
+conifer to height +1 continued the step count and grew it from 180 to 357 cells, with no
+console errors.
+
+The download grows from about 150 KB to about 470 KB: two networks per family, each with
+a second hidden layer.
+
+**Costs and limits.**
+- Each tree needs two networks trained and shipped.
+- A cut or a regrowth after an edit continues on the edit model, which grows less well
+  from scratch. Only planting returns to the gene model.
+- The edit model runs only in remodel mode. In regrow mode (the default), every gene
+  change regrows the tree from a seed with the gene model.
+
+## Final website models
+
+December 2026. Each family's website model is a gene model trained for 48,000 updates
+from its specialist, plus an edit model fine-tuned from it for 4,000 updates (see "Two
+networks per tree" above). Scores use the fixed benchmark (protocol unchanged) and the
+fixed `scripts/live_eval.py`, on `latest.pt` except for broad canopy (below). The scratch
+launchers were `final_models.py gene <family>` and `final_live.py <family>`, run from a
+frozen snapshot at f530026.
+
+### Results
+
+Gene models, against the models on the website before them (old → new):
+
+| Family | Gene response | Mean shape IoU | Worst shape IoU | Base IoU (style 42) | Dead growths | Peak state |
+| --- | --- | --- | --- | --- | --- | --- |
+| Weeping | .450 → **.680** | .642 → **.698** | .409 → **.423** | .990 → **.997** | 0 → 0 | 13.9 → 20.0 |
+| Conifer | .589 → **.701** | .807 → **.837** | .634 → .568 | .921 → **.997** | 0 → 0 | 14.4 → 14.5 |
+| Broad canopy | .496 → **.713** | .634 → **.718** | .326 → .000 | .989 → **1.000** | 0 → 4 | 18.4 → 21.5 |
+| Branching | .531 → **.665** | .668 → .664 | .000 → .000 | .966 → **.996** | 6 → 19 | 13.6 → 21.0 |
+
+The old conifer was a plain cone (target version 6). No model passes the benchmark, which
+needs every case to pass every gate. The README lists the passing cases per gate.
+
+- **Broad canopy diverged** after about 35,000 updates. Its loss rose from a median of
+  2.5 to 15, and its trees shrank (156 to 69 voxels in validation) and fragmented (largest
+  component .97 to .38). The run was stopped at 45,238 updates. Its model is `best.pt` from
+  step 28,500, which validation chose before the collapse.
+- **The last 20,000 updates bought little.** Varied-tree validation IoU rose about .015
+  between 28,000 and 44,000 updates in every family. Validation gene response peaked near
+  16,000 updates and stayed flat after that. Future long runs should be about 28,000
+  updates, with the learning rate decayed over the last quarter.
+- **Dead growths are now the weakest point.** 17 of branching's 19 come from one style and
+  fire seed. Broad canopy's 4 all have a thin trunk or sparse branches. Branching
+  survivors average .774 IoU (the old model's: .703).
+
+### Choosing the recipe (weeping, 16,000 updates, seed 0)
+
+Before the long runs, each candidate change was trained for 16,000 updates on the
+weak-gene recipe (`weakgene_16k_height`). Minutes are wall time. The first run had the
+GPU to itself; the other two shared it with four other runs.
+
+| Arm | Minutes | Gene response | Mean IoU | Worst IoU | Base IoU (style 42) | Late drift |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `weakgene_16k_height` (constant rate) | 25.7 | **.645** | .643 | **.369** | .971 | .0005 |
+| `_cos` (cosine to 10%) | 60.2* | .617 | .637 | .333 | **.993** | .0027 |
+| `_deep_cos` (+ second hidden layer) | 75.2* | .635 | **.648** | .357 | .978 | .0005 |
+
+\* shared GPU.
+
+| Difference (paired, 95% interval) | Gene response | Shape IoU |
+| --- | ---: | ---: |
+| cosine − constant | −.028 [−.044, −.012] | −.005 [−.013, +.002] |
+| deep + cosine − cosine | +.018 [+.004, +.032] | +.010 [+.003, +.019] |
+
+- **Cosine decay hurts at this length.** The constant-rate model is still improving
+  at 16,000 updates, so decaying the rate early gives up gene response.
+- **The second hidden layer helps**, by a small, significant margin. The 48,000-update
+  models therefore use the deeper network with a constant rate. That combination was
+  not trained at 16,000 updates. In hindsight, the constant rate is the likely cause of
+  broad canopy's late divergence.
+
+### Choosing the edit fine-tune (from `ARCH_weakgene_16k_height_s0`, 3,000 updates)
+
+Live edit is the share of changed voxels correct 1,024 steps after a gene change on a
+512-step tree. Two reference points:
+
+- **Doing nothing** (keeping the old tree) scores .136.
+- **Regrowing from a seed** with the new genes scores .684.
+
+| Arm | Live edit | Fresh mean IoU | Gene response | Worst IoU | Base IoU | Undo IoU |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| source, no edit training | .193 | .643 | .645 | .369 | .971 | |
+| `gt` (default mix, constant rate) | .532 | **.503** | .534 | .180 | .968 | .634 |
+| `gt_cos` (cosine) | .524 | .490 | **.552** | .124 | **.993** | **.684** |
+| `gt_old_lowlr` (rate 1e-4, old variation restarts) | .511 | .443 | .518 | .136 | .971 | .557 |
+| `gt_vfresh50` (half of variation entries restart) | **.560** | .408 | .522 | .000 | .838 | .508 |
+| `gt_warm` (500-update warmup) | .522 | .490 | .498 | **.203** | .886 | .571 |
+| `gt_lowlr` (rate 1e-4) | .520 | .481 | **.556** | .154 | .932 | .601 |
+
+- **Edit training is what makes live remodelling work.** It nearly triples live-edit
+  accuracy (.19 to .52–.56).
+- **It costs fresh growth**, about .14 mean IoU. Two levers were tested and neither
+  removes the cost:
+  - **More restarts in variation batches.** Fresh growth improves from 1/16 to 1/4
+    restarts, but is worse at 1/2. More restarts leave less practice at holding a
+    grown shape, and the benchmark scores trees at 1,024 steps.
+  - **Warmup.** Every fine-tune loses about a quarter of the base tree's IoU in its
+    first 500 updates, then slowly recovers. A warmup only delays that loss to the
+    point where the rate reaches its full value. So the loss comes from switching
+    task at full rate, not from the fresh optimizer state.
+  - **A lower rate (1e-4).** It avoids the early loss (base tree .97 at update 500),
+    but fresh growth still declines as the edits are learned, to the same level. The
+    cost comes with learning edits in a network this size, not with how the
+    fine-tune starts.
+- **`gt` is the best balance** and is the final edit recipe, run for 4,000 updates.
+
+## Capacity: memory channels and width (preliminary)
+
+December 2026, after the website models. Does a bigger network get past the limits
+above? Three weeping arms were trained from scratch with the same short schedule:
+
+- a 3,000-update specialist;
+- 6,000 gene updates (weak-gene recipe, constant rate);
+- 1,500 edit updates.
+
+The arms differ only in per-voxel memory (hidden state channels) and hidden width. One
+seed each, so these numbers are a direction to test, not a result.
+
+| Arm | Weights | Gene response | Mean IoU | Worst IoU | Base IoU | Dead | Validation: varied IoU / response (last 2,000 updates) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 8 channels, [64, 64] (website shape) | 11,213 | .322* | .298* | .000* | .434* | 66* | .559 / .650 |
+| 16 channels, [64, 64] | 14,293 | .405 | .604 | .315 | .925 | 0 | .610 / .550 |
+| **16 channels, [128, 128]** | 36,757 | **.685** | **.708** | **.341** | **.984** | 0 | **.659 / .708** |
+| Website weeping model (8 channels, [64, 64], 56,000 updates) | 11,213 | .680 | .698 | .423 | .997 | 0 | |
+
+\* The 8-channel arm's loss spiked in its last 1,000 updates (median 5.4 to 8.4), and the
+benchmark scored `latest.pt` at that moment. Its validation, measured throughout, is the
+fairer comparison. Validation never promoted a `best.pt`.
+
+- **Width is the big lever.** With 16 channels, going from 64 to 128 hidden units raises
+  gene response from .41 to .69 and mean IoU from .60 to .71. After only 9,000 updates
+  it matches the website model, which had 56,000 updates, on gene response and mean
+  shape (not yet on worst case).
+- **Channels alone do not help yet.** At width 64, 16 channels beat 8 on shape in
+  validation, but not on gene response. With 128 units and 8 channels untested, it is
+  open whether memory adds anything on top of width.
+- **Short edit stages lose more fresh growth.** After 1,500 edit updates, the wide arm
+  edits at .468 (from .183), but its fresh mean IoU falls from .708 to .546. With two
+  networks, fresh growth would stay at .708.
+- **Late loss spikes appear in short runs too.** The constant rate spiked the
+  8-channel arm and the wide arm (median 3.5 to 9.2 in its last 1,000 updates). A
+  decay at the end of every run is needed.
+
+**Cost**, measured on an idle Apple-silicon GPU:
+
+| Arm | Training (updates/s, alone) | WebGPU 16^3 (ms/step) | WebGPU 32^3 | JS CPU 16^3 |
+| --- | ---: | ---: | ---: | ---: |
+| old website model (8 channels, [64]) | | .18 | .93 | 7.8 |
+| 8 channels, [64, 64] | 7.2 | .23 | 1.19 | 14.2 |
+| 16 channels, [64, 64] | 6.0 | .43 | 2.11 | 18.1 |
+| 16 channels, [128, 128] | 4.0 | .70 | 4.65 | 47.9 |
+
+- **Training.** The wide arm trains 1.8x slower per update, but reached the website
+  model's level in about a sixth of the updates. That makes it about 3.5x faster to
+  that quality: about 40 minutes against 2.2 hours of solo training.
+- **Inference.** WebGPU stays well under a millisecond per step at 16^3. At 32^3 it costs
+  4.65 ms per step, against 1.19 ms now. The JavaScript fallback becomes slow (48 ms
+  per step).
+
+**Next steps:**
+
+1. **Retrain the website models at 16 channels and [128, 128]**, for about 28,000
+   updates with the rate decayed over the last quarter.
+2. **Add an 8-channel, [128, 128] arm**, to separate width from memory.
+3. **Sample in-between gene values for every gene.** The gene-response failures are
+   almost all half-size edits:
+   - full-size edits (±1) score .77–.92 and mostly pass;
+   - half-size edits (±.5) score .48–.60 and mostly fail;
+   - the five focused genes are only ever trained at ±1.
+4. **Bound the state by construction**, so the peak-state and occupancy gates can pass:
+   clamp occupancy to 0–1 and hidden channels to ±4, and add clamp support to the web app.
+5. **Keep the browser fast:**
+   - skip empty space (only living cells and their neighbours change; a tree fills 5–20%
+     of the grid);
+   - half precision in the shader;
+   - distil the big network into a small one if 32^3 needs it.
 
 ## Notes on steering for later work
 
