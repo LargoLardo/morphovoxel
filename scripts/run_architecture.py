@@ -19,6 +19,8 @@ is the ablations' pair_on recipe (configs/tree_family.yaml, variation curriculum
   steered_modulated_clamp / _fresh   steered_modulated plus state_clamp, or fresh_fraction 0.0625
   steered_modulated_pair3_trunk      plus counterfactual_weight 3 and trunk_dice 1.0
   steered_modulated_focus_trunk      plus extra pairs for the four weakest genes and trunk_dice 1.0
+  steered_modulated_16k / weakgene_16k   16,000 updates: the website recipe, and pair weight 3 +
+                                     focus 2 on the four weakest genes + trunk_dice 1.0
 
 Runs are runs/ARCH_<arm>_s<seed>. Finished steps are skipped and an interrupted run
 resumes from its latest checkpoint. Writes runs/ARCHITECTURE/summary.md, with paired
@@ -64,6 +66,13 @@ ARMS = {  # arm: (recipe, changes)
                                                   "gene_focus_weights": {"canopy_spread": 3, "branch_density": 3,
                                                                          "trunk_thickness": 2, "root_canopy_allocation": 2},
                                                   "loss_weights": TRUNK_WEIGHTS}),
+    # Does a longer budget remove the shape cost? The website recipe and the combined
+    # weak-gene recipe (pair weight 3, milder focus, trunk) at 16,000 updates.
+    "steered_modulated_16k": ("pair_on", {"steer_style": True, "gene_modulation": True, "iterations": 16000}),
+    "weakgene_16k": ("pair_on", {"steer_style": True, "gene_modulation": True, "iterations": 16000,
+                                 "counterfactual_weight": 3.0, "loss_weights": TRUNK_WEIGHTS,
+                                 "gene_focus_weights": {"canopy_spread": 2, "branch_density": 2,
+                                                        "trunk_thickness": 2, "root_canopy_allocation": 2}}),
 }
 METRICS = ("gene_response", "mean_iou", "worst_iou", "base_iou_style42", "dead_cases", "max_state", "mean_drift")
 
