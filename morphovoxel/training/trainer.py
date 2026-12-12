@@ -364,16 +364,26 @@ def _keep_viable_damage(original: torch.Tensor, damaged: torch.Tensor, *, paired
 
 
 def _make_scheduler(optimizer, settings):
-    """StepLR keyword arguments, or {"kind": "cosine", "total": N, "min_factor": f}.
+    """StepLR keyword arguments, {"kind": "cosine", "total": N, "min_factor": f}, or
+    {"kind": "warmup", "steps": N}.
 
     The cosine schedule falls from the base learning rate to ``min_factor`` of it over
     ``total`` optimizer updates, counted from the start of training (not of a resumed
     segment, whose scheduler state comes back from the checkpoint), then stays there.
+    The warmup schedule rises linearly to the base rate over its first ``steps`` updates,
+    then stays there: a fine-tune starts with a fresh Adam state, whose first updates
+    are otherwise full-size on every weight.
     """
     if not settings:
         return None
     settings = dict(settings)
-    if settings.pop("kind", "step") != "cosine":
+    kind = settings.pop("kind", "step")
+    if kind == "warmup":
+        steps = int(settings.pop("steps"))
+        if settings or steps < 1:
+            raise ValueError("a warmup scheduler takes steps >= 1 only")
+        return torch.optim.lr_scheduler.LambdaLR(optimizer, functools.partial(_warmup_factor, steps=steps))
+    if kind != "cosine":
         return torch.optim.lr_scheduler.StepLR(optimizer, **settings)
     total, floor = int(settings.pop("total")), float(settings.pop("min_factor", 0.1))
     if settings or total < 1 or not 0 <= floor <= 1:
@@ -384,6 +394,10 @@ def _make_scheduler(optimizer, settings):
 
 def _cosine_factor(step: int, *, total: int, floor: float) -> float:
     return floor + (1 - floor) * 0.5 * (1 + math.cos(math.pi * min(step, total) / total))
+
+
+def _warmup_factor(step: int, *, steps: int) -> float:
+    return min(1.0, (step + 1) / steps)
 
 
 def _inherit_rule_options(config: dict, source_config: dict) -> None:

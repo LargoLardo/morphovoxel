@@ -703,6 +703,23 @@ def test_cosine_learning_rate_falls_to_its_floor_and_survives_a_resume(tmp_path)
     assert math.isclose(rates[0], 1e-3)
 
 
+def test_warmup_learning_rate_rises_to_the_base_rate_and_stays():
+    from morphovoxel.training.trainer import _make_scheduler
+
+    parameter = torch.nn.Parameter(torch.zeros(1))
+    optimizer = torch.optim.Adam([parameter], lr=1e-3)
+    scheduler = _make_scheduler(optimizer, {"kind": "warmup", "steps": 4})
+    rates = []
+    for _ in range(8):
+        rates.append(optimizer.param_groups[0]["lr"])
+        optimizer.step()
+        scheduler.step()
+    assert rates == pytest.approx([2.5e-4, 5e-4, 7.5e-4, 1e-3, 1e-3, 1e-3, 1e-3, 1e-3])
+    for bad in ({"kind": "warmup", "steps": 0}, {"kind": "warmup", "steps": 4, "total": 9}):
+        with pytest.raises(ValueError, match="warmup"):
+            _make_scheduler(optimizer, bad)
+
+
 def test_cosine_schedule_trains_and_reaches_its_floor(small_variation):
     run = train({**small_variation, "run_name": "cosine", "iterations": 3,
                  "scheduler": {"kind": "cosine", "total": 2, "min_factor": 0.25}})
