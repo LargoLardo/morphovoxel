@@ -99,7 +99,7 @@ def test_16_cube_targets_are_unchanged_by_radius_scaling():
         occupancy, materials = make_tree_target(genome, 16, environment)
         digest.update(occupancy.tobytes())
         digest.update(materials.tobytes())
-    assert digest.hexdigest() == "b3d7e74a68eadd73a890220c14eaee81418f395da4287a01516f270ae4240a39"
+    assert digest.hexdigest() == "2c8184a681e60569fbfa8d8d897ebb5f72e5f783bdd1ba7c89b9528edf164dfb"
 
 
 def test_version_8_changed_only_the_conifer():

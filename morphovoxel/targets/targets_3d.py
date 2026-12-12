@@ -129,7 +129,9 @@ def _conifer_crown(
         on_trunk = center + (top - center) * fraction
         middle = on_trunk + shift * (1 - 0.5 * level)
         # Fuller foliage also widens each tier (canopy spread), now that tiers stay apart.
-        radius = (0.9 * scale + (reach - 0.9 * scale) * (1 - fraction) / (1 - crown_base)) * (0.85 + 0.3 * fullness)
+        # More tiers are thinner (they keep their gaps), so they also reach a little further.
+        radius = ((0.9 * scale + (reach - 0.9 * scale) * (1 - fraction) / (1 - crown_base))
+                  * (0.85 + 0.3 * fullness) * (1 + 0.08 * (whorls - 3)))
         distance = np.sqrt((yy - middle[1]) ** 2 + (xx - middle[2]) ** 2)
         # A slightly irregular, style-dependent outline instead of a perfect disc.
         angle = np.arctan2(yy - middle[1], xx - middle[2])
