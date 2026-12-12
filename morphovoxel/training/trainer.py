@@ -293,6 +293,34 @@ def _batch_to_device(batch: PoolBatch, device: torch.device) -> PoolBatch:
     return dataclasses.replace(batch, **moved)
 
 
+class _ReplacementPrefetch:
+    """Runs sample_counterfactual_family_data for a predicted request on a worker thread.
+
+    The function is deterministic in its arguments, so a result whose request equals
+    the actual one is exactly what calling it then would return; any other request is
+    computed on the spot. Target rasterization is CPU work that otherwise left the GPU
+    idle at the start of every update.
+    """
+
+    def __init__(self):
+        from concurrent.futures import ThreadPoolExecutor
+        self._executor = ThreadPoolExecutor(1, thread_name_prefix="targets")
+        self._pending = None
+        self.used = 0  # requests answered by a prefetched result
+
+    def submit(self, request: dict | None) -> None:
+        self._pending = None if not request else (request, self._executor.submit(sample_counterfactual_family_data, **request))
+
+    def take(self, request: dict):
+        pending, self._pending = self._pending, None
+        if pending is not None and pending[0] == request:
+            self.used += 1
+            return pending[1].result()
+        if pending is not None:
+            pending[1].cancel()
+        return sample_counterfactual_family_data(**request)
+
+
 def _stream_seed(seed: int, purpose: int, step: int, *extra: int) -> int:
     """A seed for one purpose at one step, independent across training seeds.
 
@@ -777,6 +805,52 @@ def train(config: dict) -> Path:
         best_score = transition_state["best_rank"][0]
         previous_stage = curriculum_values(start - curriculum_start, curriculum_iterations, config)["curriculum_stage"]
     pair_cursor = (start * accumulation_steps * max(1, batch // 2)) if tree_conditioned else 0
+
+    def replacement_sampling_options(batch_kind: str, curriculum: dict) -> dict:
+        if batch_kind in replay_pools:
+            return rehearsal_sampling_options(batch_kind)
+        options = {"genome_span": curriculum["genome_span"],
+                   "environment_span": curriculum["environment_span"] if context_channels else 0.0,
+                   **curriculum_sampling_options(curriculum, config)}
+        if rehearsal_training:
+            options["neutral_genome"] = TreeGenome.from_dict(recipe.get("neutral_genome", {}))
+        return options
+
+    def replacement_request(conditions: list[int], micro_step: int, options: dict) -> dict:
+        return dict(
+            pair_count=len(conditions), size=size, seed=_stream_seed(seed, 3, micro_step),
+            active_gene_names=active_gene_names, families=trained_families, **options,
+            condition_ids=conditions, minimum_branch_voxels=minimum_branch_voxels,
+            minimum_leaf_voxels=minimum_leaf_voxels, device="cpu",
+        )
+
+    def predicted_replacement(micro_step: int, current_pool, current_indices) -> dict | None:
+        """The replacement request update ``micro_step`` will make if no pair has died.
+
+        Mirrors the batch choice and _paired_pool_actions without drawing random
+        numbers; the update compares its actual request before using the result.
+        """
+        if transition_training or micro_step >= (start + iterations) * accumulation_steps:
+            return None
+        expected = batch * max(0.0, min(1.0, float(config.get("fresh_fraction", 0.25)))) / 2
+        if expected % 1 or not expected:
+            return None  # the fresh pair count would depend on a random draw
+        curriculum = curriculum_values(micro_step // accumulation_steps - curriculum_start, curriculum_iterations, config)
+        rehearsal = rehearsal_training and curriculum.get("curriculum_stage") != "basics"
+        batch_kind = "neutral" if rehearsal and base_rehearsal and micro_step % 4 == 0 else "transition"
+        next_pool = replay_pools.get(batch_kind, pool)
+        if next_pool is None:
+            return None
+        cursor = transition_state["cursors"][batch_kind] if rehearsal_training else pair_cursor
+        indices = next_pool.stratified_pair_indices(batch, cursor)
+        visits = next_pool.refresh_visits[indices]
+        if next_pool is current_pool and current_indices is not None:
+            visits = visits + torch.isin(indices, current_indices)  # this update's commit
+        oldest = torch.argsort(visits.view(-1, 2).amin(1), descending=True, stable=True)[:min(batch // 2, int(expected))]
+        conditions = next_pool.condition_ids[indices][::2][oldest.sort().values].tolist()
+        return replacement_request(conditions, micro_step, replacement_sampling_options(batch_kind, curriculum))
+
+    prefetch = _ReplacementPrefetch() if tree_conditioned else None
     for micro_step in range(start * accumulation_steps, (start + iterations) * accumulation_steps):
         step = micro_step // accumulation_steps
         accumulation_index = micro_step % accumulation_steps
@@ -882,13 +956,7 @@ def train(config: dict) -> Path:
         # asking it to switch again. Base/ordinary variation pools stay separate.
         transition_edit = transition_batch and (current_stage != "gene_transition" or choice >= .75)
         active_pool = replay_pools.get(batch_kind, pool)
-        sampling_options = ({"genome_span": curriculum["genome_span"],
-                             "environment_span": curriculum["environment_span"] if context_channels else 0.0,
-                             **curriculum_sampling_options(curriculum, config)} if tree_conditioned else {})
-        if batch_kind in replay_pools:
-            sampling_options = rehearsal_sampling_options(batch_kind)
-        elif rehearsal_training:
-            sampling_options["neutral_genome"] = TreeGenome.from_dict(recipe.get("neutral_genome", {}))
+        sampling_options = replacement_sampling_options(batch_kind, curriculum) if tree_conditioned else {}
         # The pool, its bookkeeping and new targets live on the CPU: sample, reseed and
         # replace there, then copy what the rollout reads to the device in one copy per
         # dtype (_batch_to_device). Every host-device copy waits for the GPU.
@@ -960,15 +1028,7 @@ def train(config: dict) -> Path:
                     if pool_batch.condition_ids is None or pool_batch.pair_ids is None:
                         raise ValueError("tree-family counterfactual metadata is missing")
                     replacement_conditions = pool_batch.condition_ids[reseed][::2].tolist()
-                    replacement = sample_counterfactual_family_data(
-                        len(replacement_conditions), size, _stream_seed(seed, 3, micro_step),
-                        active_gene_names=active_gene_names, families=trained_families,
-                        **sampling_options,
-                        condition_ids=replacement_conditions,
-                        minimum_branch_voxels=minimum_branch_voxels,
-                        minimum_leaf_voxels=minimum_leaf_voxels,
-                        device="cpu",
-                    )
+                    replacement = prefetch.take(replacement_request(replacement_conditions, micro_step, sampling_options))
                     genomes[reseed] = replacement.model_genomes
                     target[reseed] = replacement.target_occupancy
                     material[reseed] = replacement.target_materials
@@ -1127,6 +1187,9 @@ def train(config: dict) -> Path:
                 steps_per_second=steps_per_second(total_steps, preview_started),
             )
         (loss / accumulation_steps).backward()
+        if prefetch is not None:
+            # Build the next update's new targets on the CPU while the GPU runs this one.
+            prefetch.submit(predicted_replacement(micro_step + 1, active_pool, pool_batch.indices if pool_batch else None))
         accumulated_loss = accumulated_loss + loss.detach()
         for name, value in components.items():
             accumulated_components[name] = accumulated_components.get(name, 0.0) + value.detach()
