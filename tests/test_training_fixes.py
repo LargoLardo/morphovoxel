@@ -808,3 +808,24 @@ def test_specialists_refuse_options_they_would_ignore(tmp_path, option):
                "batch_size": 2, "pool_size": 2, "iterations": 1, "rollout_steps": 1, "persistence_steps": 1,
                "validation_steps": 0, "model_kind": "tree_specialist", option: True})
 
+
+def test_an_edit_network_exports_beside_its_growth_network_only_with_the_same_shape(small_variation):
+    """The app swaps the edit network into the growth network's world, so shapes must match."""
+    import json
+
+    exporter = _export_web()
+    growth = train({**small_variation, "run_name": "growth", "gene_modulation": True, "steer_style": True})
+    editor = train({**small_variation, "run_name": "editor", "gene_modulation": True, "steer_style": True,
+                    "family_curriculum": "gene_transition", "initialize_from_checkpoint": str(growth / "checkpoints/latest.pt")})
+    (editor / "live_two_models.json").write_text(json.dumps({"summary": {"edit@1024": 0.61234, "pre_edit": 0.1}}))
+    payload = exporter.export({"weeping": str(growth)}, {"weeping": str(editor)})
+    model = payload["models"]["weeping"]
+    assert payload["format"] == 3 and model["edit"]["run"] == "editor" and model["edit"]["live_edit"] == 0.612
+    assert [(l["in"], l["out"]) for l in model["edit"]["layers"]] == [(l["in"], l["out"]) for l in model["layers"]]
+    assert model["edit"]["layers"] != model["layers"]  # its own weights
+    assert "edit" not in exporter.export({"weeping": str(growth)})["models"]["weeping"]
+    unsteered = train({**small_variation, "run_name": "unsteered", "gene_modulation": True})
+    with pytest.raises(ValueError, match="shape, steering and gene scale"):
+        exporter.export({"weeping": str(growth)}, {"weeping": str(unsteered)})
+    with pytest.raises(ValueError, match="without a growth network"):
+        exporter.export({"weeping": str(growth)}, {"conifer": str(editor)})

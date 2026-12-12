@@ -26,15 +26,15 @@ ROOT = Path(__file__).resolve().parents[1]
 # Steered, gene-modulated models (configs/tree_family_v3.yaml settings), one per family
 # from that family's specialist; each beat the previously published model on gene
 # response and shape IoU (reports/architecture.md). The Facing slider turns them.
-DEFAULT_MODELS = {
-    "weeping": "runs/WEB_weeping_s0",
-    "conifer": "runs/WEB_conifer_s0",
-    "broad_canopy": "runs/WEB_broad_canopy_s0",
-    "branching": "runs/WEB_branching_s0",
-}
+DEFAULT_MODELS = {family: f"runs/FINAL48_gene_{family}_s0" for family in TREE_FAMILIES}
+# The network the app switches to once genes change on a grown tree. Trained on live
+# edits, it remodels far better than the growth network, but grows worse from a seed;
+# the two together keep both (reports/architecture.md, "Two networks per tree").
+DEFAULT_EDIT_MODELS = {family: f"runs/FINAL48_live_{family}_s0" for family in TREE_FAMILIES}
 # 2: models may carry `steer` (style-steered perception, which the app's orientation
 # turns) and `gene_scale` (the first layer's genome-dependent scale).
-FORMAT_VERSION = 2
+# 3: models may carry `edit`, a second network of the same shape for remodelling.
+FORMAT_VERSION = 3
 
 
 def _b64(tensor: torch.Tensor) -> str:
@@ -115,9 +115,32 @@ def export_model(run: Path, family: str) -> dict:
     }
 
 
-def export(models: dict[str, str]) -> dict:
+def _shape(model: dict) -> tuple:
+    return ([(layer["in"], layer["out"], layer["relu"]) for layer in model["layers"]],
+            model["steer"], "gene_scale" in model)
+
+
+def export_edit_model(run: Path, family: str, growth: dict) -> dict:
+    """The remodelling network, which must run in the growth network's place unchanged."""
+    model = export_model(run, family)
+    if _shape(model) != _shape(growth) or model["fire_rate"] != growth["fire_rate"]:
+        raise ValueError(f"{run.name}: the edit network must have the growth network's shape, steering and gene scale")
+    keep = ("run", "checkpoint", "sha256", "fire_rate", "layers", "steer", "gene_scale", "benchmark")
+    edit = {key: model[key] for key in keep if key in model}
+    # Measured with both networks: grown by the growth network, remodelled by this one.
+    measured = run / "live_two_models.json"
+    if measured.is_file():
+        summary = json.loads(measured.read_text(encoding="utf-8"))["summary"]
+        edit["live_edit"] = round(float(summary["edit@1024"]), 3)
+        edit["live_edit_unchanged"] = round(float(summary["pre_edit"]), 3)
+    return edit
+
+
+def export(models: dict[str, str], edits: dict[str, str] | None = None) -> dict:
     layout = None
     exported = {}
+    for family in set(edits or {}) - set(models):
+        raise ValueError(f"edit network for {family!r} without a growth network")
     for family, run in models.items():
         if family not in TREE_FAMILIES:
             raise ValueError(f"unknown family {family!r}")
@@ -129,6 +152,11 @@ def export(models: dict[str, str]) -> dict:
             raise ValueError("seed noise is not supported by the web app")
         layout = shape
         exported[family] = export_model(ROOT / run, family)
+        if (edits or {}).get(family):
+            edit_session = LabSession.from_run(ROOT / edits[family], requested_device="cpu")
+            if (edit_session.shape, edit_session.layout.materials, edit_session.layout.hidden) != shape[:3]:
+                raise ValueError(f"{edits[family]}: the edit network must share the growth network's state layout")
+            exported[family]["edit"] = export_edit_model(ROOT / edits[family], family, exported[family])
     (world, *_), materials, hidden, seed_size = layout
     return {
         "format": FORMAT_VERSION,
@@ -154,18 +182,25 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--model", action="append", default=[], metavar="FAMILY=RUN",
                         help="replace one family's run (repeatable)")
+    parser.add_argument("--edit", action="append", default=[], metavar="FAMILY=RUN",
+                        help="replace one family's remodelling run, or drop it with FAMILY= (repeatable)")
     parser.add_argument("--output", type=Path, default=ROOT / "web/public/models.json")
     args = parser.parse_args()
-    models = dict(DEFAULT_MODELS)
+    models, edits = dict(DEFAULT_MODELS), dict(DEFAULT_EDIT_MODELS)
     for item in args.model:
         family, _, run = item.partition("=")
         models[family] = run
-    payload = export(models)
+    for item in args.edit:
+        family, _, run = item.partition("=")
+        edits[family] = run
+    payload = export(models, {family: run for family, run in edits.items() if run})
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(payload, separators=(",", ":")) + "\n", encoding="utf-8")
     print(f"wrote {args.output} ({args.output.stat().st_size / 1024:.0f} KiB)")
     for family, model in payload["models"].items():
         print(f"  {family:13} {model['run']:32} {model['benchmark']}")
+        if "edit" in model:
+            print(f"  {'':13} edit: {model['edit']['run']:26} live edit {model['edit'].get('live_edit')}")
 
 
 if __name__ == "__main__":

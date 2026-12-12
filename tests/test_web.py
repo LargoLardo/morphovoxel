@@ -271,28 +271,39 @@ def test_published_models_are_complete():
     assert manifest["format"] == export_web.FORMAT_VERSION
     assert set(manifest["models"]) == set(TREE_FAMILIES)
     assert [gene["name"] for gene in manifest["genome"]["genes"]] == [s.name for s in export_web.TREE_GENE_SPECS]
-    genome_size = TreeGenome.model_size()
-    for family, model in manifest["models"].items():
-        layers = model["layers"]
-        assert layers[0]["in"] == manifest["channels"] * 5 + genome_size
-        assert layers[-1]["out"] == manifest["channels"] and not layers[-1]["relu"]
-        for layer in layers:
-            weights = np.frombuffer(base64.b64decode(layer["weight"]), dtype="<f4")
-            assert weights.size == layer["in"] * layer["out"] and np.isfinite(weights).all()
-            assert np.frombuffer(base64.b64decode(layer["bias"]), dtype="<f4").size == layer["out"]
-        if "gene_scale" in model:
-            scale = model["gene_scale"]
-            assert np.frombuffer(base64.b64decode(scale["weight"]), dtype="<f4").size == layers[0]["out"] * genome_size
-            assert np.frombuffer(base64.b64decode(scale["bias"]), dtype="<f4").size == layers[0]["out"]
-        checkpoint = ROOT / "runs" / model["run"] / "checkpoints" / model["checkpoint"]
-        if checkpoint.is_file():  # runs/ is local only; CI checks the structure above
-            # The published weights are the checkpoint's (whatever targets its benchmark used:
-            # export_model refuses to publish a score from superseded targets, tested elsewhere).
-            from morphovoxel.lab import LabSession
+    for model in manifest["models"].values():
+        _check_published_network(model, manifest)
+        if "edit" in model:  # the app runs it in the growth network's world
+            edit = model["edit"]
+            assert [(l["in"], l["out"], l["relu"]) for l in edit["layers"]] == \
+                [(l["in"], l["out"], l["relu"]) for l in model["layers"]]
+            assert edit["steer"] == model["steer"] and ("gene_scale" in edit) == ("gene_scale" in model)
+            assert edit["fire_rate"] == model["fire_rate"]
+            _check_published_network(edit, manifest)
 
-            session = LabSession.from_run(checkpoint.parents[1], requested_device="cpu",
-                                          requested_checkpoint=model["checkpoint"])
-            assert session.checkpoint_sha256 == model["sha256"]
-            exported = {"layers": export_web.model_layers(session.model), **export_web.model_extras(session.model)}
-            assert {key: exported.get(key) for key in ("layers", "steer", "gene_scale")} == \
-                {key: model.get(key) for key in ("layers", "steer", "gene_scale")}
+
+def _check_published_network(model, manifest):
+    genome_size = TreeGenome.model_size()
+    layers = model["layers"]
+    assert layers[0]["in"] == manifest["channels"] * 5 + genome_size
+    assert layers[-1]["out"] == manifest["channels"] and not layers[-1]["relu"]
+    for layer in layers:
+        weights = np.frombuffer(base64.b64decode(layer["weight"]), dtype="<f4")
+        assert weights.size == layer["in"] * layer["out"] and np.isfinite(weights).all()
+        assert np.frombuffer(base64.b64decode(layer["bias"]), dtype="<f4").size == layer["out"]
+    if "gene_scale" in model:
+        scale = model["gene_scale"]
+        assert np.frombuffer(base64.b64decode(scale["weight"]), dtype="<f4").size == layers[0]["out"] * genome_size
+        assert np.frombuffer(base64.b64decode(scale["bias"]), dtype="<f4").size == layers[0]["out"]
+    checkpoint = ROOT / "runs" / model["run"] / "checkpoints" / model["checkpoint"]
+    if checkpoint.is_file():  # runs/ is local only; CI checks the structure above
+        # The published weights are the checkpoint's (whatever targets its benchmark used:
+        # export_model refuses to publish a score from superseded targets, tested elsewhere).
+        from morphovoxel.lab import LabSession
+
+        session = LabSession.from_run(checkpoint.parents[1], requested_device="cpu",
+                                      requested_checkpoint=model["checkpoint"])
+        assert session.checkpoint_sha256 == model["sha256"]
+        exported = {"layers": export_web.model_layers(session.model), **export_web.model_extras(session.model)}
+        assert {key: exported.get(key) for key in ("layers", "steer", "gene_scale")} == \
+            {key: model.get(key) for key in ("layers", "steer", "gene_scale")}
