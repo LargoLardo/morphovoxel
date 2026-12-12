@@ -669,3 +669,43 @@ def test_prefetched_replacement_targets_leave_training_unchanged(small_variation
     second = torch.load(direct / "checkpoints/latest.pt", map_location="cpu", weights_only=False)
     assert all(torch.equal(first["model"][key], second["model"][key]) for key in first["model"])
     assert all(torch.equal(value, second["pool"][key]) for key, value in first["pool"].items())
+
+
+def test_cosine_learning_rate_falls_to_its_floor_and_survives_a_resume(tmp_path):
+    import math
+
+    from morphovoxel.training.trainer import _make_scheduler
+
+    parameter = torch.nn.Parameter(torch.zeros(1))
+    optimizer = torch.optim.Adam([parameter], lr=1e-3)
+    scheduler = _make_scheduler(optimizer, {"kind": "cosine", "total": 100, "min_factor": 0.1})
+    rates = []
+    for _ in range(120):
+        rates.append(optimizer.param_groups[0]["lr"])
+        optimizer.step()
+        scheduler.step()
+    assert rates[0] == pytest.approx(1e-3) and rates[50] == pytest.approx(1e-3 * (0.1 + 0.9 * 0.5))
+    assert rates[100] == pytest.approx(1e-4) and rates[119] == pytest.approx(1e-4)
+    assert all(a >= b for a, b in zip(rates, rates[1:]))
+    # A resumed segment continues the same curve from the saved scheduler state.
+    resumed_optimizer = torch.optim.Adam([parameter], lr=1e-3)
+    resumed = _make_scheduler(resumed_optimizer, {"kind": "cosine", "total": 100, "min_factor": 0.1})
+    resumed.load_state_dict({**scheduler.state_dict(), "last_epoch": 40, "_last_lr": [rates[40]]})
+    resumed_optimizer.param_groups[0]["lr"] = rates[40]
+    resumed_optimizer.step()
+    resumed.step()
+    assert resumed_optimizer.param_groups[0]["lr"] == pytest.approx(rates[41])
+    # The step schedule is unchanged, and bad settings are refused.
+    step = _make_scheduler(torch.optim.Adam([parameter], lr=1.0), {"step_size": 2, "gamma": 0.5})
+    assert isinstance(step, torch.optim.lr_scheduler.StepLR)
+    with pytest.raises(ValueError, match="cosine"):
+        _make_scheduler(optimizer, {"kind": "cosine", "total": 10, "warmup": 3})
+    assert math.isclose(rates[0], 1e-3)
+
+
+def test_cosine_schedule_trains_and_reaches_its_floor(small_variation):
+    run = train({**small_variation, "run_name": "cosine", "iterations": 3,
+                 "scheduler": {"kind": "cosine", "total": 2, "min_factor": 0.25}})
+    payload = torch.load(run / "checkpoints/latest.pt", map_location="cpu", weights_only=False)
+    learning_rate = float(small_variation.get("learning_rate", 1e-3))
+    assert payload["optimizer"]["param_groups"][0]["lr"] == pytest.approx(learning_rate * 0.25)

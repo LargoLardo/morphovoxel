@@ -23,6 +23,8 @@ is the ablations' pair_on recipe (configs/tree_family.yaml, variation curriculum
                                      focus 2 on the four weakest genes + trunk_dice 1.0
   weakgene_16k_rv                    weakgene_16k plus loss_weights.relative_volume 1.0
   weakgene_16k_height                weakgene_16k with height also focused (weight 2)
+  weakgene_16k_height_cos / _deep_cos   plus a cosine learning rate (to 10%), and a second
+                                     64-unit hidden layer inserted as the identity
 
 Runs are runs/ARCH_<arm>_s<seed>. Finished steps are skipped and an interrupted run
 resumes from its latest checkpoint. Writes runs/ARCHITECTURE/summary.md, with paired
@@ -46,6 +48,10 @@ from morphovoxel.metrics import paired_bootstrap_interval  # noqa: E402
 
 ROOT = ablations.ROOT
 TRUNK_WEIGHTS = {**load_config(ROOT / "configs/tree_family.yaml")["loss_weights"], "trunk_dice": 1.0}
+WEAKGENE_HEIGHT = {"steer_style": True, "gene_modulation": True, "iterations": 16000, "counterfactual_weight": 3.0,
+                   "loss_weights": TRUNK_WEIGHTS,
+                   "gene_focus_weights": {"canopy_spread": 2, "branch_density": 2, "height": 2,
+                                          "trunk_thickness": 2, "root_canopy_allocation": 2}}
 ARMS = {  # arm: (recipe, changes)
     "current": ("pair_on", {}),
     "modulated": ("pair_on", {"gene_modulation": True}),
@@ -80,6 +86,10 @@ ARMS = {  # arm: (recipe, changes)
                                         "counterfactual_weight": 3.0, "loss_weights": TRUNK_WEIGHTS,
                                         "gene_focus_weights": {"canopy_spread": 2, "branch_density": 2, "height": 2,
                                                                "trunk_thickness": 2, "root_canopy_allocation": 2}}),
+    # Before a long run: does a decaying learning rate, and then a second hidden layer, help?
+    "weakgene_16k_height_cos": ("pair_on", {**WEAKGENE_HEIGHT, "scheduler": {"kind": "cosine", "total": 16000}}),
+    "weakgene_16k_height_deep_cos": ("pair_on", {**WEAKGENE_HEIGHT, "scheduler": {"kind": "cosine", "total": 16000},
+                                                 "hidden_layers": [64, 64], "deepen_initialization": True}),
     # The weak-gene recipe's worst case is an overgrown short tree (height -1, 2.6x its
     # target's voxels): add the overgrowth loss relative to the target's own mass.
     "weakgene_16k_rv": ("pair_on", {"steer_style": True, "gene_modulation": True, "iterations": 16000,

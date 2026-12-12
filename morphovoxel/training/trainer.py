@@ -5,6 +5,7 @@ import dataclasses
 import functools
 import json
 import logging
+import math
 import random
 import time
 from pathlib import Path
@@ -362,6 +363,29 @@ def _keep_viable_damage(original: torch.Tensor, damaged: torch.Tensor, *, paired
     return torch.where(living.view(-1, *([1] * (damaged.ndim - 1))), damaged, original)
 
 
+def _make_scheduler(optimizer, settings):
+    """StepLR keyword arguments, or {"kind": "cosine", "total": N, "min_factor": f}.
+
+    The cosine schedule falls from the base learning rate to ``min_factor`` of it over
+    ``total`` optimizer updates, counted from the start of training (not of a resumed
+    segment, whose scheduler state comes back from the checkpoint), then stays there.
+    """
+    if not settings:
+        return None
+    settings = dict(settings)
+    if settings.pop("kind", "step") != "cosine":
+        return torch.optim.lr_scheduler.StepLR(optimizer, **settings)
+    total, floor = int(settings.pop("total")), float(settings.pop("min_factor", 0.1))
+    if settings or total < 1 or not 0 <= floor <= 1:
+        raise ValueError("a cosine scheduler takes total >= 1 and min_factor in [0, 1] only")
+    return torch.optim.lr_scheduler.LambdaLR(
+        optimizer, functools.partial(_cosine_factor, total=total, floor=floor))
+
+
+def _cosine_factor(step: int, *, total: int, floor: float) -> float:
+    return floor + (1 - floor) * 0.5 * (1 + math.cos(math.pi * min(step, total) / total))
+
+
 def train(config: dict) -> Path:
     """Train an NCA and persist a reproducible, visualizable run."""
     config = dict(config)
@@ -509,7 +533,7 @@ def train(config: dict) -> Path:
     if optimizer_class is None:
         raise ValueError("optimizer must be 'adam' or 'adamw'")
     optimizer = optimizer_class(model.parameters(), lr=float(config.get("learning_rate", 1e-3)))
-    scheduler = torch.optim.lr_scheduler.StepLR(optimizer, **config["scheduler"]) if config.get("scheduler") else None
+    scheduler = _make_scheduler(optimizer, config.get("scheduler"))
     start, restored = 0, None
     targets_changed = validation_changed = False
     if config.get("resume"):
