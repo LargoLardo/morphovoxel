@@ -89,6 +89,27 @@ def test_focus_keeps_all_conditions_and_practices_isolated_endpoints():
             assert low.with_values({name: 1}) == high
 
 
+def test_focused_genes_can_practise_in_between_values():
+    """By default focused genes train only at the span's ends; the option adds interior values."""
+    config = {"family_curriculum": "variation", "gene_focus_weights": {"height": 4, "branch_length": 2},
+              "neutral_fraction": 0., "interior_gene_fraction": 1., "initial_genome_span": 1.}
+    conditions = gene_condition_schedule(TREE_FAMILIES, gene_focus_weights(config))
+    base = TreeGenome().with_values({"canopy_spread": .2})
+
+    def focused_values(extra):
+        options = curriculum_sampling_options(curriculum_values(99, 100, {**config, **extra}), {**config, **extra})
+        data = sample_counterfactual_family_data(len(conditions), 16, 42, condition_ids=conditions,
+                                                 neutral_genome=base, **options)
+        return [(low.value(FAMILY_GENE_NAMES[c % 8]), high.value(FAMILY_GENE_NAMES[c % 8]))
+                for c, low, high in zip(conditions, data.genomes[::2], data.genomes[1::2])
+                if FAMILY_GENE_NAMES[c % 8] in config["gene_focus_weights"]]
+
+    default, off = focused_values({}), focused_values({"focused_interior_fraction": 0.})
+    assert default == off and set(default) == {(-1., 1.)}  # unchanged unless asked
+    interior = focused_values({"focused_interior_fraction": 1.})
+    assert all(-1 <= low < high <= 1 and (low, high) != (-1., 1.) for low, high in interior)
+
+
 @pytest.mark.parametrize("weights", [[], {"typo": 2}, {"height": 0}, {"height": True}, {"height": 2.5}, {"height": 17}])
 def test_focus_rejects_invalid_weights(weights):
     with pytest.raises(ValueError, match="gene_focus_weights"):

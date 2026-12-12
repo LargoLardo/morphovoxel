@@ -224,6 +224,9 @@ def curriculum_sampling_options(values: dict, config: dict) -> dict:
         # combinations widen; retain both endpoints and intermediate values.
         "isolated_gene_fraction": float(config.get("isolated_gene_fraction", .5)),
         "interior_gene_fraction": float(config.get("interior_gene_fraction", .5)),
+        # Focused genes otherwise train only at the span's ends, so in-between values
+        # (the benchmark's +-0.5 edits) are never practised for them.
+        "focused_interior_fraction": float(config.get("focused_interior_fraction", 0.)),
         "base_transition_fraction": float(config.get("base_transition_fraction", .5)) if values["curriculum_stage"] == "gene_transition" else 0.,
         "focus_genes": tuple(gene_focus_weights(config)) if values["curriculum_stage"] != "basics" else (),
     }
@@ -349,6 +352,7 @@ def sample_counterfactual_family_data(
     random_gene_values: bool = False,
     isolated_gene_fraction: float = 0.0,
     interior_gene_fraction: float = 0.0,
+    focused_interior_fraction: float = 0.0,
     base_transition_fraction: float = 0.0,
     focus_genes: Sequence[str] = (),
     neutral_genome: TreeGenome | None = None,
@@ -368,7 +372,8 @@ def sample_counterfactual_family_data(
     background_span = genome_span if background_span is None else background_span
     if not 0 <= background_span <= genome_span or any(
         not 0 <= fraction <= 1
-        for fraction in (style_random_fraction, neutral_fraction, isolated_gene_fraction, interior_gene_fraction, base_transition_fraction)
+        for fraction in (style_random_fraction, neutral_fraction, isolated_gene_fraction, interior_gene_fraction,
+                         focused_interior_fraction, base_transition_fraction)
     ):
         raise ValueError("background span and sampling fractions are out of range")
     if style_seeds is not None:
@@ -401,7 +406,10 @@ def sample_counterfactual_family_data(
         neutral = genome_span == 0 or (not focused and neutral_fraction > 0 and rng.random() < neutral_fraction)
         base_transition = not neutral and base_transition_fraction > 0 and rng.random() < base_transition_fraction
         isolated = not neutral and (focused or (isolated_gene_fraction > 0 and rng.random() < isolated_gene_fraction))
-        interior = not neutral and not focused and (random_gene_values or (interior_gene_fraction > 0 and rng.random() < interior_gene_fraction))
+        if focused:
+            interior = not neutral and focused_interior_fraction > 0 and rng.random() < focused_interior_fraction
+        else:
+            interior = not neutral and (random_gene_values or (interior_gene_fraction > 0 and rng.random() < interior_gene_fraction))
         for attempt in range(128):
             sample_seed = int(rng.integers(0, 2**31))
             base = (replace(neutral_genome, family=family) if (neutral or base_transition or focused) and neutral_genome is not None else

@@ -24,7 +24,7 @@ DEVICES = ["cpu",pytest.param("mps", marks=pytest.mark.skipif(
 ))]
 
 NEW_KEYS_OFF = {"state_trajectory_weight": 0.0, "curriculum_hold_iterations": 0, "counterfactual_pair_mean": "all",
-                "damage_scale": "world"}
+                "damage_scale": "world", "focused_interior_fraction": 0.0}
 
 
 class _Transient(torch.nn.Module):
