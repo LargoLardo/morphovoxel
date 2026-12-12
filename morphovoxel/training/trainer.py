@@ -364,12 +364,14 @@ def _keep_viable_damage(original: torch.Tensor, damaged: torch.Tensor, *, paired
 
 
 def _make_scheduler(optimizer, settings):
-    """StepLR keyword arguments, {"kind": "cosine", "total": N, "min_factor": f}, or
-    {"kind": "warmup", "steps": N}.
+    """StepLR keyword arguments, {"kind": "cosine", "total": N, "min_factor": f, "start": S},
+    or {"kind": "warmup", "steps": N}.
 
-    The cosine schedule falls from the base learning rate to ``min_factor`` of it over
-    ``total`` optimizer updates, counted from the start of training (not of a resumed
-    segment, whose scheduler state comes back from the checkpoint), then stays there.
+    The cosine schedule holds the base learning rate until update ``start`` (default 0),
+    then falls to ``min_factor`` of it by update ``total``, counted from the start of
+    training (not of a resumed segment, whose scheduler state comes back from the
+    checkpoint), then stays there. Holding, then decaying over the last quarter, keeps a
+    constant rate's learning speed without its late loss spikes.
     The warmup schedule rises linearly to the base rate over its first ``steps`` updates,
     then stays there: a fine-tune starts with a fresh Adam state, whose first updates
     are otherwise full-size on every weight.
@@ -386,14 +388,16 @@ def _make_scheduler(optimizer, settings):
     if kind != "cosine":
         return torch.optim.lr_scheduler.StepLR(optimizer, **settings)
     total, floor = int(settings.pop("total")), float(settings.pop("min_factor", 0.1))
-    if settings or total < 1 or not 0 <= floor <= 1:
-        raise ValueError("a cosine scheduler takes total >= 1 and min_factor in [0, 1] only")
+    start = int(settings.pop("start", 0))
+    if settings or total < 1 or not 0 <= floor <= 1 or not 0 <= start < total:
+        raise ValueError("a cosine scheduler takes total >= 1, min_factor in [0, 1] and 0 <= start < total only")
     return torch.optim.lr_scheduler.LambdaLR(
-        optimizer, functools.partial(_cosine_factor, total=total, floor=floor))
+        optimizer, functools.partial(_cosine_factor, total=total, floor=floor, start=start))
 
 
-def _cosine_factor(step: int, *, total: int, floor: float) -> float:
-    return floor + (1 - floor) * 0.5 * (1 + math.cos(math.pi * min(step, total) / total))
+def _cosine_factor(step: int, *, total: int, floor: float, start: int = 0) -> float:
+    progress = min(max(step - start, 0), total - start) / (total - start)
+    return floor + (1 - floor) * 0.5 * (1 + math.cos(math.pi * progress))
 
 
 def _warmup_factor(step: int, *, steps: int) -> float:

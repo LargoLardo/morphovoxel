@@ -3,6 +3,8 @@ import importlib.util
 from pathlib import Path
 
 import pandas as pd
+import math
+
 import pytest
 import torch
 
@@ -703,6 +705,26 @@ def test_cosine_learning_rate_falls_to_its_floor_and_survives_a_resume(tmp_path)
     assert math.isclose(rates[0], 1e-3)
 
 
+def test_cosine_can_hold_the_base_rate_then_decay_over_the_end():
+    from morphovoxel.training.trainer import _make_scheduler
+
+    parameter = torch.nn.Parameter(torch.zeros(1))
+    optimizer = torch.optim.Adam([parameter], lr=1e-3)
+    scheduler = _make_scheduler(optimizer, {"kind": "cosine", "total": 100, "start": 75, "min_factor": 0.1})
+    rates = []
+    for _ in range(110):
+        rates.append(optimizer.param_groups[0]["lr"])
+        optimizer.step()
+        scheduler.step()
+    assert rates[:76] == pytest.approx([1e-3] * 76)
+    assert rates[100] == pytest.approx(1e-4) and rates[109] == pytest.approx(1e-4)
+    assert rates[88] == pytest.approx(1e-3 * (0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * 13 / 25))))
+    assert all(a >= b for a, b in zip(rates, rates[1:]))
+    for bad in (100, -1):
+        with pytest.raises(ValueError, match="start"):
+            _make_scheduler(optimizer, {"kind": "cosine", "total": 100, "start": bad})
+
+
 def test_warmup_learning_rate_rises_to_the_base_rate_and_stays():
     from morphovoxel.training.trainer import _make_scheduler
 
@@ -785,3 +807,4 @@ def test_specialists_refuse_options_they_would_ignore(tmp_path, option):
         train({"runs_root": str(tmp_path), "device": "cpu", "materials": 4, "hidden_channels": 1, "world_size": 8,
                "batch_size": 2, "pool_size": 2, "iterations": 1, "rollout_steps": 1, "persistence_steps": 1,
                "validation_steps": 0, "model_kind": "tree_specialist", option: True})
+
