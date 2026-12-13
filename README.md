@@ -63,6 +63,10 @@ both ([report](reports/architecture.md#two-networks-per-tree)).
 - **Peak state and occupancy:** every model fails both, because the state is unbounded.
 - **Dead seeds:** branching and broad canopy lose a few.
 
+**Branching redesign.** Target version 10 redraws the branching tree as a broadleaf with a
+rounded crown, so it no longer looks like the broad canopy. The website's branching model
+above still grows the version 9 tree until it is retrained.
+
 The gate-by-gate counts are in the
 [report](reports/architecture.md#final-website-models).
 
@@ -270,7 +274,7 @@ Cleanup never touches `.venv`, `runs`, `variant_archive` or `graphify-out`.
 
 ## Compatibility
 
-Tree targets are version 9 and genomes are schema version 2. Version 9 spaces the conifer's tiers so the trunk shows between them and keeps the trunk inside the crown, and scales the tiers' minimum thickness with grids above 16^3; the other families are byte-identical to version 7 (tested). Version 8 was a development step of the same conifer whose 16^3 shape changed under one version number, so `scripts/export_web.py` and `scripts/run_ablations.py` refuse or re-score conifer benchmarks from before version 9 (and other families' from before version 5). Version 6 reshaped the conifer into a closed cone of whorls; the other families' targets are unchanged, but conifer scores in the Results above were measured against the version 5 conifer. Version 7 scales radii, and the base's height above the floor, with grids above 16^3 (size / 16), so a 32^3 tree keeps the 16^3 proportions instead of branches half as thick; targets up to 16^3 are byte-identical (tested at 16^3). Checkpoints trained on target versions 3–8 still load; resuming them rebuilds their pools and remeasures validation. Validation is version 3: its score is graded instead of being pinned to 0 by any state above the limit, and its regrowth check removes a share of the tree rather than of the grid. Older targets and genomes, and mismatched architectures, are rejected.
+Tree targets are version 10 and genomes are schema version 2. Version 10 redraws the branching tree as a broadleaf with a rounded crown: steep forked limbs and lower side branches carrying leaf clusters over a bare lower trunk. The other families are byte-identical to version 9 (tested), and branching benchmarks from before version 10 are refused or re-scored. Version 9 spaces the conifer's tiers so the trunk shows between them and keeps the trunk inside the crown, and scales the tiers' minimum thickness with grids above 16^3; the other families are byte-identical to version 7 (tested). Version 8 was a development step of the same conifer whose 16^3 shape changed under one version number, so `scripts/export_web.py` and `scripts/run_ablations.py` refuse or re-score conifer benchmarks from before version 9 (branching's from before version 10, and the other families' from before version 5). Version 6 reshaped the conifer into a closed cone of whorls; the other families' targets are unchanged, but conifer scores in the Results above were measured against the version 5 conifer. Version 7 scales radii, and the base's height above the floor, with grids above 16^3 (size / 16), so a 32^3 tree keeps the 16^3 proportions instead of branches half as thick; targets up to 16^3 are byte-identical (tested at 16^3). Checkpoints trained on target versions 3–9 still load; resuming them rebuilds their pools and remeasures validation. Validation is version 3: its score is graded instead of being pinned to 0 by any state above the limit, and its regrowth check removes a share of the tree rather than of the grid. Older targets and genomes, and mismatched architectures, are rejected.
 
 ## Further reading
 

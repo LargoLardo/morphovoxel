@@ -90,7 +90,8 @@ def _target_set():
 def test_16_cube_targets_are_unchanged_by_radius_scaling():
     """Pins every 16^3 target (the benchmark's size). Version 7 scaled radii with the
     grid and left 16^3 byte-identical; version 8 changed only the conifer (spaced
-    tiers, trunk through the crown; the other families are checked separately below).
+    tiers, trunk through the crown), version 10 only the branching tree (the other
+    families are checked separately below).
     Change this digest only with a new target version and a note on what moved."""
     import hashlib
 
@@ -99,20 +100,44 @@ def test_16_cube_targets_are_unchanged_by_radius_scaling():
         occupancy, materials = make_tree_target(genome, 16, environment)
         digest.update(occupancy.tobytes())
         digest.update(materials.tobytes())
-    assert digest.hexdigest() == "2c8184a681e60569fbfa8d8d897ebb5f72e5f783bdd1ba7c89b9528edf164dfb"
+    assert digest.hexdigest() == "4781315ffedfb15f68699ef9d3a6969c2e12a52c56d61c92329db3dcbac662d6"
 
 
-def test_versions_8_and_9_changed_only_the_conifer():
-    """The other families' 16^3 targets are byte-identical to version 7's (and 6's)."""
+def _family_digest(families):
     import hashlib
 
     digest = hashlib.sha256()
     for genome, environment in _target_set():
-        if genome.family != "conifer":
+        if genome.family in families:
             occupancy, materials = make_tree_target(genome, 16, environment)
             digest.update(occupancy.tobytes())
             digest.update(materials.tobytes())
-    assert digest.hexdigest() == "688834a8130929648a8a488cdc3e2e1a48bd9db59d876b7601c7d3739070d6c1"
+    return digest.hexdigest()
+
+
+def test_versions_8_to_10_left_weeping_and_broad_canopy_unchanged():
+    """Their 16^3 targets are byte-identical to version 7's (and 6's)."""
+    assert _family_digest({"weeping", "broad_canopy"}) == "f62f9589dee0f4b46a789bdd83cf6a2536a52d2cd4f7997081a8abc42c4915f1"
+
+
+def test_version_10_changed_only_the_branching_tree():
+    """Every other family's 16^3 targets are byte-identical to version 9's."""
+    assert _family_digest({"weeping", "broad_canopy", "conifer"}) == "454250223887389ed3fad1687ca0f2df49a4b9733d252e99bec5484b47c88e6c"
+
+
+@pytest.mark.parametrize("style", [42, 970806])
+def test_branching_tree_has_a_rounded_crown_unlike_the_broad_canopy(style):
+    def crown(family):
+        occupancy, materials = make_tree_target(TreeGenome(family, style_seed=style), 16)
+        leaves = np.argwhere(materials == 3)
+        height = np.ptp(leaves[:, 0]) + 1
+        return occupancy > 0.5, height / (max(np.ptp(leaves[:, 1]), np.ptp(leaves[:, 2])) + 1)
+
+    branching, round_ratio = crown("branching")
+    broad, flat_ratio = crown("broad_canopy")
+    assert round_ratio > 0.9 and flat_ratio < 0.6          # a dome, not a flat table (1.11 vs 0.45)
+    assert (branching & broad).sum() / (branching | broad).sum() < 0.3
+    assert not branching[0].any()                          # room above the default tree to grow taller
 
 
 @pytest.mark.parametrize("family", ["weeping", "conifer", "broad_canopy", "branching"])

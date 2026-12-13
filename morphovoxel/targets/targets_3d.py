@@ -9,7 +9,7 @@ import numpy as np
 from ..environment import ENVIRONMENT_CHANNELS, EnvironmentSpec, make_environment_context
 from ..genomes import TreeGenome
 
-TREE_TARGET_VERSION = 9
+TREE_TARGET_VERSION = 10
 # Earlier versions share the model layout, but their pooled targets and
 # validation scores must be rebuilt when training resumes. Version 6 reshaped
 # the conifer into a closed cone of whorls; the other families are unchanged.
@@ -21,11 +21,14 @@ TREE_TARGET_VERSION = 9
 # version-8 scores are not comparable. Its tiers' minimum thickness also scales with
 # grids above 16^3. Known limits: on some genomes a tier more (branch density) adds
 # fewer leaf voxels than it removes by thinning the others, and nearly flat tiers
-# (branch inclination about 0.6) cover one or two layers together.
-TREE_TARGET_COMPATIBLE_VERSIONS = (3, 4, 5, 6, 7, 8, TREE_TARGET_VERSION)
+# (branch inclination about 0.6) cover one or two layers together. Version 10 redraws
+# the branching tree, which looked too much like the broad canopy, as a broadleaf tree
+# with a rounded crown: forked limbs and side branches carrying leaf clusters over a
+# bare lower trunk. The other families are unchanged.
+TREE_TARGET_COMPATIBLE_VERSIONS = (3, 4, 5, 6, 7, 8, 9, TREE_TARGET_VERSION)
 # The first version whose 16^3 targets equal the current ones, per family: scores
 # measured on an earlier version describe a different task.
-TREE_TARGET_SINCE = {"weeping": 5, "broad_canopy": 5, "branching": 5, "conifer": 9}
+TREE_TARGET_SINCE = {"weeping": 5, "broad_canopy": 5, "branching": 10, "conifer": 9}
 
 
 @lru_cache(maxsize=16)
@@ -162,6 +165,75 @@ def _conifer_crown(
     return leaves
 
 
+def _branching_crown(
+    shape: tuple[int, int, int],
+    center: np.ndarray,
+    top: np.ndarray,
+    genome: TreeGenome,
+    *,
+    length: float,
+    limb: float,
+    leaf: float,
+    shift: np.ndarray,
+    scale: float = 1.0,
+) -> tuple[np.ndarray, np.ndarray]:
+    """The branching family's crown (version 10): a broadleaf tree with a bare lower trunk,
+    a few steep limbs that each fork in two, and lower side branches between them, with
+    leaf clusters at the forks, the tips and over the leader forming a rounded crown.
+
+    ``length`` is a limb's length to its tips, ``limb`` its radius, ``leaf`` a cluster's
+    radius, ``shift`` offsets the crown sideways (asymmetry), ``scale`` is size / 16.
+    """
+    branches = np.zeros(shape, dtype=bool)
+    leaves = np.zeros(shape, dtype=bool)
+    style_phase = genome.style_phase
+    limbs = 2 + int(_normalized(genome, "branch_density") * 3 + 0.5)       # 2 to 5
+    inclination = genome.value("branch_inclination")
+    for index in range(limbs):
+        level = (index + 0.5) / limbs
+        on_trunk = center + (top - center) * (0.45 + 0.3 * level)
+        offset = index * 2 * np.pi / limbs
+        angle = style_phase + offset + 0.25 * math.sin(style_phase + offset * 1.7)
+        reach = length * (1 + 0.1 * math.cos(style_phase + offset * 2.3))
+        # The limb rises steeply to its fork; inclination lifts or lowers the whole limb.
+        steep = 0.9 + 0.45 * inclination
+        first = reach * 0.5
+        fork = on_trunk + np.array((-first * steep, math.sin(angle) * first, math.cos(angle) * first)) + shift * 0.5
+        _segment(branches, tuple(on_trunk), tuple(fork), limb, connected=True)
+        # Foliage along the sides of the crown too: a cluster at each fork.
+        _ball(leaves, *(fork + np.array((-0.3 * leaf, 0.0, 0.0))), leaf * 0.85)
+        # One twig climbs inward toward the top of the crown, the other reaches out and
+        # lower for its side, so the clusters trace a dome rather than a flat table.
+        for side, turn, climb, out in ((-1.0, 0.35, 0.6, 0.45), (1.0, 0.75, -0.05, 0.75)):
+            twig = angle + side * turn
+            second = reach * 0.6
+            tip = fork + np.array((-second * (steep + climb), math.sin(twig) * second * out,
+                                   math.cos(twig) * second * out)) + shift * 0.5
+            tip[0] = max(tip[0], leaf)   # keep the cluster inside the world, not cut off by its top
+            _segment(branches, tuple(fork), tuple(tip), max(0.5 * scale, limb * 0.75), connected=True)
+            _ball(leaves, *tip, leaf * 1.2)
+    # The leader carries a cluster too, so the crown closes over the trunk.
+    crown = top + shift + np.array((-0.6 * leaf, 0.0, 0.0))
+    crown[0] = max(crown[0], leaf * 1.2)
+    _segment(branches, tuple(top), tuple(crown), max(0.5 * scale, limb * 0.75), connected=True)
+    _ball(leaves, *crown, leaf * 1.6)
+    # Lower side branches between the limbs reach out sideways with leaves at their tips,
+    # rounding off the sides of the crown.
+    for index in range(limbs):
+        level = (index + 0.5) / limbs
+        on_trunk = center + (top - center) * (0.3 + 0.15 * level)
+        offset = (index + 0.5) * 2 * np.pi / limbs
+        angle = style_phase + offset + 0.25 * math.sin(style_phase + offset * 1.3)
+        side_reach = length * 0.75 * (1 + 0.1 * math.cos(style_phase + offset * 1.9))
+        rise = 0.3 + 0.25 * inclination
+        tip = on_trunk + np.array((-side_reach * rise, math.sin(angle) * side_reach,
+                                   math.cos(angle) * side_reach)) + shift * 0.4
+        tip[0] = min(tip[0], center[0] - leaf * 1.3)   # clusters stay clear of the ground
+        _segment(branches, tuple(on_trunk), tuple(tip), max(0.5 * scale, limb * 0.8), connected=True)
+        _ball(leaves, *tip, leaf * 1.1)
+    return branches, leaves
+
+
 def make_tree_target(
     genome: TreeGenome,
     size: int = 16,
@@ -243,6 +315,18 @@ def make_tree_target(
             shift=np.array((0.0, math.sin(family_angle), math.cos(family_angle))) * asymmetry * size * 0.08,
             scale=scale,
         )
+        branch_count = 0
+    if genome.family == "branching":
+        crown_branches, crown_leaves = _branching_crown(
+            trunk.shape, center, top, genome,
+            length=base_length * 1.2,
+            limb=max(0.5, thickness * 0.55) * scale,
+            leaf=max(0.75, thickness * 0.5 + spread * (0.4 + 0.3 * allocation)) * scale,
+            shift=np.array((0.0, math.sin(family_angle), math.cos(family_angle))) * asymmetry * size * 0.08,
+            scale=scale,
+        )
+        branches |= crown_branches
+        leaves |= crown_leaves
         branch_count = 0
     for index in range(branch_count):
         level = (index + 1) / (branch_count + 1)
