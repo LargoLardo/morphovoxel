@@ -12,7 +12,7 @@ The later sections cover the website models built from these results: [two netwo
 tree](#two-networks-per-tree), for live remodelling, and the [final website
 models](#final-website-models) (48,000 updates per family), followed by a preliminary
 [capacity test](#capacity-memory-channels-and-width-preliminary) and [benchmark protocol
-2](#benchmark-protocol-2-no-peak-state-gate), which drops the peak-state gate.
+2](#benchmark-protocol-2-no-peak-state-or-occupancy-gate), which drops the peak-state and occupancy gates.
 
 ## What changed and why
 
@@ -222,7 +222,7 @@ needs every case to pass every gate. Cases passing each gate, old → new:
 | Largest connected fraction | ≥ .85 | 116 → 119 of 140 | 140 → 139 of 140 | 139 → 136 of 140 | 119 → 117 of 140 |
 | Late drift | ≤ .05 | 138 → 139 of 140 | 140 → 140 | 136 → 135 of 140 | 138 → 140 of 140 |
 | Peak state (protocol 1 only) | ≤ 4 | fail → fail | fail → fail | fail → fail | fail → fail |
-| Occupancy within 0–1 | every cell | fail → fail | fail → fail | fail → fail | fail → fail |
+| Occupancy within 0–1 (protocol 1 only) | every cell | fail → fail | fail → fail | fail → fail | fail → fail |
 
 Gene response fails almost only on half-size edits:
 
@@ -360,31 +360,108 @@ fairer comparison. Validation never promoted a `best.pt`.
   4.65 ms per step, against 1.19 ms now. The JavaScript fallback becomes slow (48 ms
   per step).
 
+### Grid: channels, width and layers
+
+All eight combinations of 8 or 16 channels, width 64 or 128, and one or two hidden layers.
+Each is weeping, with a 3,000-update specialist, then 6,000 gene updates from the
+specialist's `best.pt`. Both stages decay the rate over their last quarter. One seed per
+cell, trained with the Metal kernels (below) and no fallbacks.
+
+| Channels | Width × layers | Gene response | Mean IoU | Worst IoU | Base IoU | Dead |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 8 | 64 × 1 | .583 | .574 | .000 | .968 | 4 |
+| 16 | 64 × 1 | .635 | .650 | .338 | .984 | 0 |
+| 8 | 64 × 2 (website shape) | .336 | .321 | .000 | .494 | 68 |
+| 16 | 64 × 2 | .492 | .655 | .396 | 1.000 | 0 |
+| 8 | 128 × 1 | .629 | .522 | .000 | .987 | 23 |
+| 16 | 128 × 1 | .660 | .696 | .000 | 1.000 | 1 |
+| 8 | 128 × 2 | .495 | .552 | .000 | .994 | 27 |
+| **16** | **128 × 2** | **.688** | .694 | **.434** | .962 | **0** |
+
+- **16 channels beat 8 at every size on shape:** mean IoU +.074, +.338, +.169 and +.139
+  (all intervals above zero). On gene response the gain is large with two layers (+.156
+  and +.193) and small or unclear with one (+.052, and +.031 [−.018, +.084]). Much of the
+  8-channel deficit is dead seeds: 8-channel cells lost 4 to 68 growths, 16-channel cells
+  0 or 1. These are 9,000-update results; the 8-channel website models reached .665–.713
+  after 48,000.
+- **Two layers vs one at 16 channels and width 128:** gene response +.028 [+.011, +.046],
+  mostly on half-size edits (.540 against .486), and mean IoU equal (−.002 [−.016, +.015]).
+  That is about twice the seed-to-seed difference measured below (.013). At width 64 the
+  same comparison went the other way (−.143), on a specialist whose `best.pt` came early,
+  so single cells can mislead.
+- **Cost of the second layer:** 1.6× the training time (4.5 against 7.1 updates/s with
+  the kernels, alone) and 1.9× the browser time (WebGPU .71 against .38 ms per step at
+  16^3, 4.67 against 2.53 at 32^3; JS CPU 49 against 24 ms at 16^3).
+
+### Screening the recipe at 16 channels, [128, 128]
+
+Each arm continues the same weeping specialist (3,000 updates) for 6,000 gene updates with
+the rate decayed over the last quarter, and changes one thing.
+
+| Arm | Gene response (±1 / ±.5) | Mean IoU | Worst IoU | vs control: response | vs control: IoU |
+| --- | --- | ---: | ---: | --- | --- |
+| control | .678 (.81 / .54) | .716 | .462 | | |
+| control, training seed 1 | .691 (.83 / .55) | .716 | .438 | +.013 [−.001, +.027] | .000 [−.007, +.007] |
+| **asymmetry focus weight 2** | **.710 (.86 / .56)** | .723 | .483 | **+.032 [+.015, +.050]** | +.007 [−.000, +.015] |
+| in-between values for focused genes, half the time | .683 (.76 / .60) | .659 | .294 | +.005 [−.023, +.034] | −.056 [−.068, −.045] |
+| asymmetry focus + in-between values a fifth of the time | .683 (.81 / .56) | .717 | .442 | +.005 [−.013, +.023] | +.001 [−.010, +.012] |
+| clamp every channel to ±4, occupancy to 0–1 | .609 (.74 / .47) | .660 | .377 | −.070 [−.102, −.040] | −.054 [−.063, −.046] |
+
+- **Adopt the asymmetry focus.** It is the only arm clearly above the seed-to-seed
+  difference. Asymmetry is the most common worst-case shape failure.
+- **In-between practice does not fix half-size edits.** At half the time it raises
+  half-size response (.60 against .54) but costs .056 mean IoU. At a fifth of the time, on
+  top of the asymmetry focus, it does nothing for half-size edits (.56) and loses .027 of
+  the focus's gain (−.027 [−.043, −.012]).
+- **The clamp costs quality**, and with protocol 2 it no longer buys a gate. A clamp at 20
+  was stopped unfinished once the gates it served were dropped.
+- **Width and decay fix branching's dead seeds.** The same control on branching (its own
+  3,000-update specialist) scored .698 response and .718 mean IoU with no dead growths,
+  against .665, .664 and 19 dead for the 48,000-update website model.
+
+### Metal kernels
+
+`MORPHOVOXEL_METAL_FUSED=1` runs the network part of each training step in hand-written
+Metal kernels (`morphovoxel/metal_fused.py`, opt-in). They skip empty tiles and fall back to
+the standard path on any error. Gradients match the standard path to about 3e-7. Real
+trainer, alone on the GPU, 300 updates per run, two to four runs each:
+
+| Shape | Standard (updates/s) | Kernels | Speedup |
+| --- | ---: | ---: | ---: |
+| 8 channels, [64, 64] (website) | 7.1 | 9.8 | 1.39× |
+| 16 channels, [128] | 6.7 | 7.1 | 1.07× |
+| 16 channels, [128, 128] | 4.0 | 4.5 | 1.11× |
+
+An isolated test of the update step measured 1.59× for the wide network. Grown trees fill
+more of the grid than in that test, leaving fewer empty tiles to skip, and the network
+is a smaller share of a real update.
+
 **Next steps:**
 
-1. **Retrain the website models at 16 channels and [128, 128]**, for about 28,000
-   updates with the rate decayed over the last quarter.
-2. **Add an 8-channel, [128, 128] arm**, to separate width from memory.
-3. **Sample in-between gene values for every gene.** The gene-response failures are
-   almost all half-size edits:
-   - full-size edits (±1) score .77–.92 and mostly pass;
-   - half-size edits (±.5) score .48–.60 and mostly fail;
-   - the five focused genes are only ever trained at ±1.
-4. **Bound the state by construction**, so the peak-state and occupancy gates can pass:
-   clamp occupancy to 0–1 and hidden channels to ±4, and add clamp support to the web app.
-5. **Keep the browser fast:**
+1. **Retrain the website models at 16 channels and width 128**, with the asymmetry focus,
+   for about 28,000 updates with the rate decayed over the last quarter (branching on
+   target version 10). One against two hidden layers is the open choice.
+2. **Find another fix for half-size edits.** They remain the main gene-response failure,
+   and in-between practice did not help at either dose.
+3. **Keep the browser fast:**
    - skip empty space (only living cells and their neighbours change; a tree fills 5–20%
      of the grid);
    - half precision in the shader;
    - distil the big network into a small one if 32^3 needs it.
 
-## Benchmark protocol 2: no peak-state gate
+## Benchmark protocol 2: no peak-state or occupancy gate
 
-Protocol 1 required every value of every case to stay within ±4 for all 1,024 steps. Every
-model failed it. On 12 December 2026 the project owner decided to drop it. Protocol 2 keeps
-the finiteness gate, still reports the peak (`max_state`), and changes nothing else: same
-panel, metrics and other gates. Scores are comparable across the two protocols; only the
-pass/fail list loses `state_bounds`.
+Protocol 1 had two gates that every model failed on values the app never shows:
+
+- **peak state:** every value of every case within ±4 for all 1,024 steps;
+- **occupancy:** every cell's occupancy within 0–1 at every step.
+
+On 12 December 2026 the project owner decided to drop both, for a pass/fail list that marks
+only failures you can see. Protocol 2 keeps the finiteness gate, still reports the peak
+(`max_state`) and the share of cells outside 0–1 (`occupancy_violation`), and changes
+nothing else: same panel, metrics and other gates. Scores are comparable across the two
+protocols; only the pass/fail list loses `state_bounds` and `occupancy_bounds`. The
+benchmark's live-edit check and `scripts/live_eval.py` follow the same settings.
 
 The evidence is a 20,000-step run of each website network, about 20× the benchmark. It
 uses 8 trees per network: the base genes in 2 styles and 6 random genomes at half range.
@@ -409,14 +486,20 @@ change, as in the app's remodel mode. Peaks are tracked every step, as the bench
   same spike on extreme genes.
 - **Nothing visible depends on the peak.** The app draws a voxel when its occupancy passes
   a threshold, never shows hidden values, and computes in 32-bit floats.
+- **Occupancy overshoots for the same reason.** It reaches about −2 to 3 while a tree
+  grows from its seed, then drifts 0.1–0.3 outside 0–1 (more after cuts). The network adds
+  an update each step and nothing pulls occupancy back into range; the losses only ask
+  whether a voxel ends above or below 0.5. The app only compares occupancy with thresholds
+  (0.5 to draw a voxel, 0.1 for the faint view and for living cells), so values past 1 act
+  as 1 and below 0 as 0. **It would matter for smooth rendering** (surfaces interpolated
+  from occupancy) or fading by fullness; then clamp occupancy (`state_clamp`) or penalise
+  it in training (`seed_stability_weight` does this for the first growth steps).
 - **Trees die from cuts, not instability.** The models were never trained with damage
   (`damage_probability` is 0 in every run), so 19 cuts without regrowth wear trees away,
   and the edit networks grow less well. Regrowth training is deferred.
-- **A gate at 20 would not help.** Unclamped, it trips on the same harmless spike (broad
-  canopy 21.5, branching 21.0); with a clamp at 20 it passes by construction. A clamp
-  (`state_clamp`) also forces occupancy into 0–1, which would pass the occupancy gate, the
-  other gate every model fails for the same early overshoot. A clamp at 4 cost .070 gene
-  response in screening.
+- **A peak gate at 20 would not help.** Unclamped, it trips on the same harmless spike
+  (broad canopy 21.5, branching 21.0); with a clamp at 20 it passes by construction. A
+  clamp at 4 cost .070 gene response in screening.
 
 Training is unchanged: the magnitude loss, validation ranking and `state_clamp` still use
 the run's `state_limit` (4 by default).

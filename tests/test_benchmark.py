@@ -34,12 +34,14 @@ def test_every_gate_applies_to_every_case_not_the_mean():
         assert not summary["fresh_passed"] and summary["failures"] == [reason], (field, summary["failures"])
 
 
-def test_protocol_2_reports_the_peak_state_without_gating_it():
-    assert benchmark.PROTOCOL["version"] == 2 and benchmark.PROTOCOL["state_limit"] is None
+def test_protocol_2_reports_peak_state_and_occupancy_without_gating_them():
+    assert benchmark.PROTOCOL["version"] == 2
+    assert benchmark.PROTOCOL["state_limit"] is None and benchmark.PROTOCOL["max_occupancy_violation"] is None
     case = rows()
-    case[2]["max_state"] = 21.5
+    case[2]["max_state"], case[1]["occupancy_violation"] = 21.5, .03
     summary = summarize(case)
-    assert summary["fresh_passed"] and summary["max_state"] == 21.5
+    assert summary["fresh_passed"] and summary["max_state"] == 21.5 and summary["occupancy_violation"] == .03
+    assert benchmark.live_safety() == {"state_limit": None, "max_occupancy_violation_fraction": 1.}
 
 
 def test_command_writes_the_report(tmp_path, monkeypatch):

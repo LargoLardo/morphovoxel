@@ -34,7 +34,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from morphovoxel.benchmark import PROTOCOL
+from morphovoxel.benchmark import live_safety
 from morphovoxel.genomes import FAMILY_GENE_NAMES, tree_genome_tensor
 from morphovoxel.lab import LabSession
 from morphovoxel.random_utils import fork_rng
@@ -69,7 +69,7 @@ def _changed(a, am, b, bm) -> np.ndarray:
 
 
 def protocol(session: LabSession) -> dict:
-    criteria = ValidationCriteria(min_steps=1024, state_limit=PROTOCOL["state_limit"], min_target_iou=.7, min_material_accuracy=.9,
+    criteria = ValidationCriteria(min_steps=1024, **live_safety(), min_target_iou=.7, min_material_accuracy=.9,
                                   max_late_drift=.05, min_transition_edit_accuracy=.7)
     return validate_gene_transition_sessions(
         session.model, [replace(session.active_tree_genome, style_seed=s) for s in STYLES],

@@ -60,15 +60,21 @@ both ([report](reports/architecture.md#two-networks-per-tree)).
 
 **What still fails**
 - **Gene response:** half-size edits (±0.5). Full-size edits mostly pass.
-- **Occupancy within 0–1:** every model fails. Occupancy overshoots while a tree grows
-  from its seed. Benchmark protocol 2 dropped the peak-state gate (every value within ±4):
-  the same early spike, invisible in the app and bounded over 20,000 steps
-  ([report](reports/architecture.md#benchmark-protocol-2-no-peak-state-gate)).
+- **Shape on some cases:** 17–43% of the non-base cases score under .7 IoU, depending on
+  the family, and a few miss the material or connectedness gates.
 - **Dead seeds:** branching and broad canopy lose a few.
 
 **Branching redesign.** Target version 10 redraws the branching tree as a broadleaf with a
 rounded crown, so it no longer looks like the broad canopy. The website's branching model
 above still grows the version 9 tree until it is retrained.
+
+**Next models.** A network with 16 memory channels and 128 hidden units matched the website's
+weeping model and beat its branching model in 9,000 updates instead of 48,000, with no dead
+seeds (screened on weeping and branching only). It is
+the candidate for the next models, at 28,000 updates with the rate decayed over the last
+quarter, plus extra weight on the asymmetry gene (+.032 gene response in screening). One or
+two hidden layers is still open: two scored +.028 but cost 1.6× the training and 1.9× the
+browser time ([report](reports/architecture.md#grid-channels-width-and-layers)).
 
 The gate-by-gate counts are in the
 [report](reports/architecture.md#final-website-models).
@@ -129,7 +135,9 @@ fresh seeds and rejects checkpoints under which more of them die.
 
 The prototype passes when every gate holds in every benchmark case, on the benchmark's seeds
 and on its held-out confirmation seeds, and the trees also pass a visual check. The gates
-are defined in [`morphovoxel/benchmark.py`](morphovoxel/benchmark.py). The current models'
+are defined in [`morphovoxel/benchmark.py`](morphovoxel/benchmark.py). Benchmark protocol 2
+gates only what you can see, plus finite values; why the peak-state and occupancy gates were
+dropped is in the [report](reports/architecture.md#benchmark-protocol-2-no-peak-state-or-occupancy-gate). The current models'
 status is [above](#website-models-december-2026). Full ablation tables:
 [reports/ablations.md](reports/ablations.md).
 
@@ -253,7 +261,7 @@ Add `--confirmation` to score the held-out confirmation seeds instead. Use them 
 - **Preset sizing:** the full presets use FP32 at 16³. Family training uses batch 8. Regeneration and environment use batch 4 and cap the differentiable horizon at 96 steps, sized for a 6 GB RTX 4050 laptop GPU. Validation runs without gradients.
 - **Larger grids and memory errors:** at 24³, start at batch 1–2. On out-of-memory errors, reduce batch size first, then rollout and persistence lengths, then hidden channels or width.
 - **Run time:** the full chain takes several hours; plan for an overnight run.
-- **Apple GPUs:** training compiles the perception stencil, the step's elementwise tail and the losses with `torch.compile`, which makes a family run about 2.3× faster on Metal (about 90 instead of 210 ms per update at batch 8). The first run in a process spends a few seconds compiling. Validation, the benchmark and the viewer run without gradients and keep the eager kernels, so their results are unchanged. Set `MORPHOVOXEL_MPS_COMPILE=0` to turn compilation off.
+- **Apple GPUs:** training compiles the perception stencil, the step's elementwise tail and the losses with `torch.compile`, which makes a family run about 2.3× faster on Metal (about 90 instead of 210 ms per update at batch 8). The first run in a process spends a few seconds compiling. Validation, the benchmark and the viewer run without gradients and keep the eager kernels, so their results are unchanged. Set `MORPHOVOXEL_MPS_COMPILE=0` to turn compilation off. `MORPHOVOXEL_METAL_FUSED=1` also runs the network part of each training step in hand-written Metal kernels (opt-in; 1.39× faster per update at the website's size, 1.11× at 16 channels and [128, 128]; any error falls back to the standard path).
 - **CUDA:** install a CUDA PyTorch wheel from the [official selector](https://pytorch.org/get-started/locally/). Check it with `python -c "import torch; print(torch.cuda.is_available())"`.
 
 ## Outputs

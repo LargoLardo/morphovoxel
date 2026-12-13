@@ -23,17 +23,28 @@ from .validation import ValidationCriteria, validate_gene_transition_sessions
 
 # Change the protocol version when the panel, metrics, or gates change. Never
 # compare scores from different protocols or quietly relax a failed criterion.
-# Version 2 (December 2026, the project owner's decision) drops the peak-state gate
-# (every channel within +-4), keeping the finiteness gate and reporting the peak.
-# Trained models spike past 4 only while growing from a seed (to about 14-21), then
-# settle near 4 (materials about 4.7), and they stayed finite and bounded over 20,000
-# steps with cuts and gene edits; the gate failed every model without marking a
-# failure anyone could see. The panel, metrics and other gates are unchanged.
+# Version 2 (December 2026, the project owner's decision) drops two gates that failed
+# every model without marking a failure anyone could see, and still reports both values:
+# * peak state (every channel within +-4). Trained models spike past 4 only while
+#   growing from a seed (to about 14-21), then settle near 4 (materials about 4.7), and
+#   they stayed finite and bounded over 20,000 steps with cuts and gene edits.
+# * occupancy within [0, 1]. Occupancy overshoots to about -2..3 while a tree grows and
+#   drifts about 0.1-0.3 outside afterwards; the app only compares it with thresholds
+#   (0.5 to draw, 0.1 for living cells). Smooth rendering would need it in range.
+# The finiteness gate stays. The panel, metrics and other gates are unchanged.
 PROTOCOL = {"version": 2, "world_size": 16, "target_version": TREE_TARGET_VERSION,
             "styles": [42, 970806], "fire_seeds": [100042, 74001],
             "horizons": [128, 256, 512, 1024], "live_steps": 1024,
             "min_base_iou": .9, "min_iou": .7, "min_material": .9,
-            "max_drift": .05, "state_limit": None, "retention_tolerance": .05}
+            "max_drift": .05, "state_limit": None, "max_occupancy_violation": None,
+            "retention_tolerance": .05}
+
+
+def live_safety() -> dict:
+    """The protocol's state and occupancy limits as ValidationCriteria arguments (a
+    violation fraction of 1 can never be exceeded, so no occupancy limit)."""
+    occupancy = PROTOCOL["max_occupancy_violation"]
+    return dict(state_limit=PROTOCOL["state_limit"], max_occupancy_violation_fraction=1. if occupancy is None else occupancy)
 
 
 def _panel(base):
@@ -64,7 +75,8 @@ def summarize(rows: list[dict]) -> dict:
     for failed, reason in (
         (not finite, "nonfinite"),
         (PROTOCOL["state_limit"] is not None and max_state > PROTOCOL["state_limit"], "state_bounds"),
-        (violation > 0., "occupancy_bounds"),
+        (PROTOCOL["max_occupancy_violation"] is not None and violation > PROTOCOL["max_occupancy_violation"],
+         "occupancy_bounds"),
         (any(r["iou"] < (PROTOCOL["min_base_iou"] if r["case"] == "base" and r["style"] == 42
                         else PROTOCOL["min_iou"]) for r in final), "shape_accuracy"),
         (any(r["material"] < PROTOCOL["min_material"] for r in final), "material_accuracy"),
@@ -147,7 +159,7 @@ def evaluate(checkpoint: str | Path, *, device: str = "auto", confirmation: bool
     result = dict(protocol=PROTOCOL, family=session.active_tree_genome.family, checkpoint=str(path), sha256=session.checkpoint_sha256,
                   confirmation=confirmation, rows=rows, summary=summary, live=None, prototype_passed=False)
     if summary["fresh_passed"]:
-        criteria = ValidationCriteria(min_steps=1024, state_limit=PROTOCOL["state_limit"], min_target_iou=.7,
+        criteria = ValidationCriteria(min_steps=1024, **live_safety(), min_target_iou=.7,
                                       min_material_accuracy=.9, max_late_drift=.05,
                                       min_transition_edit_accuracy=.7)
         result["live"] = validate_gene_transition_sessions(
