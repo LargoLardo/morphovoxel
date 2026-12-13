@@ -12,7 +12,8 @@ The later sections cover the website models built from these results: [two netwo
 tree](#two-networks-per-tree), for live remodelling, and the [final website
 models](#final-website-models) (48,000 updates per family), followed by a preliminary
 [capacity test](#capacity-memory-channels-and-width-preliminary) and [benchmark protocol
-2](#benchmark-protocol-2-no-peak-state-or-occupancy-gate), which drops the peak-state and occupancy gates.
+2](#benchmark-protocol-2-no-peak-state-or-occupancy-gate), which drops the peak-state and occupancy gates. The current website models are [version
+2](#website-models-version-2-16-channels-two-128-unit-layers).
 
 ## What changed and why
 
@@ -503,6 +504,120 @@ change, as in the app's remodel mode. Peaks are tracked every step, as the bench
 
 Training is unchanged: the magnitude loss, validation ranking and `state_clamp` still use
 the run's `state_limit` (4 by default).
+
+## Website models, version 2 (16 channels, two 128-unit layers)
+
+December 2026, after the [grid](#grid-channels-width-and-layers) and the screening. All
+four families with 16 channels and width 128, with one and with two hidden layers: eight
+streams trained side by side from a frozen snapshot (7aeb327, scratch launcher
+`final28.py`), with the Metal kernels for the gene and edit stages:
+
+- a 5,000-update specialist from scratch;
+- 28,000 gene updates from its `best.pt`: the weak-gene recipe plus asymmetry focus
+  weight 2, rate held for 21,000 updates and then decayed to 10%;
+- 4,000 edit updates (gene transitions, constant rate) from the gene model's `latest.pt`.
+
+Scores are benchmark protocol 2 on `latest.pt`; branching is on target version 10.
+
+### Gene networks
+
+| Family | Layers | Gene response | Mean IoU | Worst IoU | Base IoU | Dead |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Weeping | 1 | .727 | .659 | .000 | 1.000 | 24 |
+| | **2** | **.805** | **.841** | **.525** | 1.000 | 0 |
+| Conifer | 1 | collapsed (below) | | | | 140 |
+| | **2** | **.775** | **.889** | **.641** | 1.000 | 0 |
+| Broad canopy | 1 | .720 | .706 | .000 | 1.000 | 16 |
+| | **2** | **.776** | **.823** | **.576** | .996 | 0 |
+| Branching | 1 | .725 | .772 | .496 | 1.000 | 0 |
+| | **2** | **.741** | .768 | .000 | .990 | 2 |
+
+The previous website models scored .680/.698, .701/.837, .713/.718 and .665/.664 (gene
+response / mean IoU; branching on the version 9 tree). **Two layers won in every family,
+by far more than the grid's +.028**, and lost almost no growths. The 2-layer networks are
+the website's gene networks.
+
+Cases passing each gate (2 layers; previous website model in brackets):
+
+| Gate | Weeping | Conifer | Broad canopy | Branching |
+| --- | --- | --- | --- | --- |
+| Gene response ≥ .7 (of 128) | 100 (64) | 82 (78) | 92 (66) | 88 (72) |
+| Shape IoU ≥ .7 (of 138) | 121 (78) | 126 (115) | 127 (100) | 110 (102) |
+| Material ≥ .9 (of 140) | 140 (134) | 140 (140) | 140 (132) | 125 (120) |
+| Largest component ≥ .85 (of 140) | 139 (119) | 140 (139) | 139 (136) | 124 (117) |
+| Late drift ≤ .05 (of 140) | 140 (139) | 140 (140) | 140 (135) | 119 (140) |
+
+Full-size edits (±1) score .88–.98 and pass in every case for weeping, conifer and broad
+canopy. Half-size edits (±.5) score .57–.67 and pass in 28–56% of cases: still the main
+gene-response failure. No family passes every gate; conifer fails only shape (12 cases)
+and gene response.
+
+**Still learning at 28,000 updates.** Before the decay, median loss fell 8–10% per 2,000
+updates (weeping 2.10, 1.94, 1.76), and validation IoU on varied genomes rose to the end:
+
+| Family | 12–16k | 16–20k | 20–24k | 24–28k |
+| --- | ---: | ---: | ---: | ---: |
+| Weeping | .608 | .703 | .735 | .762 |
+| Conifer | .703 | .782 | .790 | .821 |
+| Broad canopy | .706 | .719 | .739 | .770 |
+| Branching | .629 | .651 | .679 | .715 |
+
+Unlike the 64-wide models, whose last 20,000 updates bought little, these had not run out
+of room: a longer run would probably help.
+
+**The 1-layer conifer never trained.** Its specialist lost every seed by update 400. A batch
+with no living cell gets no gradient, and its reseeds died the same way, so the loss sat at
+one value for the remaining 4,600 specialist updates and all 28,000 gene and 4,000 edit
+updates. It was a dead-seed accident, not a 1-layer limit. The trainer now stops a run once
+the whole batch has been dead for 200 updates (`dead_batch_patience`).
+
+**Time.** Eight streams at once ran slower than the grid: the 2-layer gene stages averaged
+0.8 updates/s (9.5 hours), the 1-layer ones 1.1.
+
+### Edit networks
+
+Grown by the gene network and remodelled by the edit network (`scripts/live_eval.py`
+detail, as in [two networks per tree](#two-networks-per-tree)); previous website pair in
+brackets:
+
+| Family | Live edit | Shape after the edit | Undo back to base | Fresh growth IoU |
+| --- | --- | --- | --- | --- |
+| Weeping | .541 (.608) | .471 (.539) | .480 (.699) | .855 (.709) |
+| Conifer | .753 (.763) | .816 (.747) | .945 (.893) | .901 (.843) |
+| Broad canopy | .659 (.623) | .606 (.510) | .680 (.660) | .831 (.724) |
+| Branching | .517 (.606) | .331 (.611) | .258 (.738) | .790 (.675) |
+
+The gene networks alone barely remodel: live edit .075, .089 and .074 for weeping,
+branching and broad canopy, about what leaving the tree alone scores (.067–.072). So every
+family keeps an edit network, but weeping's and branching's remodel worse than before.
+
+**Not the learning rate.** The gene stage ends at 10% of the rate and the edit stage
+restarts at the full rate with a fresh optimizer, so a rate shock was the first
+suspect. Repeating the weeping and branching edit stages with gentler rates did not help:
+
+| Edit stage rate | Weeping: live edit / fresh mean IoU | Branching: live edit / fresh mean IoU |
+| --- | --- | --- |
+| 3e-4 constant (used) | .546 / .565 | .506 / .377 |
+| 1e-4 decayed to 1e-5 | .494 / .662 | .483 / .330 |
+| 3e-5 constant | .462 / .670 | .379 / .441 |
+
+(Edit network alone.) Gentler rates keep more fresh growth but learn less remodelling.
+An earlier reading that validation collapsed in the edit stage's first 500 updates
+compared two different validation panels: the edit stage validates only gene transitions.
+
+**Open hypotheses:**
+
+1. **Too few edit updates for a network three times larger.** Weeping's and branching's
+   edit losses stayed flat for all 4,000 updates (about 10 and 11–14); conifer's, which
+   matched the previous model, fell from 6.5 to 1.7. A longer edit stage tests this.
+2. **A firmer grower is harder to reshape.** The 2-layer trees hold their shape (the gene
+   network alone changes almost nothing), and the 1-layer edit networks, from weaker gene
+   models, remodelled better (weeping .630, branching .660, edit network alone).
+3. **Branching's new tree is the hardest to restructure:** limb count, length and
+   asymmetry change its structure, and its gene network is the weakest of the four.
+
+**Cost.** The four pairs are 1.6 MB instead of 470 KB. A WebGPU step at 16^3 takes 0.71 ms
+instead of 0.22, and the JavaScript fallback 49 ms instead of 14.
 
 ## Notes on steering for later work
 

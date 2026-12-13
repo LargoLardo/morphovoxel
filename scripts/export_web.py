@@ -23,14 +23,15 @@ from morphovoxel.model_3d import NeuralCA3D
 from morphovoxel.targets.targets_3d import TREE_TARGET_SINCE
 
 ROOT = Path(__file__).resolve().parents[1]
-# Steered, gene-modulated models (configs/tree_family_v3.yaml settings), one per family
-# from that family's specialist; each beat the previously published model on gene
-# response and shape IoU (reports/architecture.md). The Facing slider turns them.
-DEFAULT_MODELS = {family: f"runs/FINAL48_gene_{family}_s0" for family in TREE_FAMILIES}
+# Steered, gene-modulated models, one per family from that family's specialist: 16 hidden
+# channels and two 128-unit layers, 28,000 gene updates with the rate decayed over the
+# last quarter. Each beat the previously published model on gene response and shape IoU
+# (reports/architecture.md). The Facing slider turns them.
+DEFAULT_MODELS = {family: f"runs/F28_w128x2_gene_{family}" for family in TREE_FAMILIES}
 # The network the app switches to once genes change on a grown tree. Trained on live
 # edits, it remodels far better than the growth network, but grows worse from a seed;
 # the two together keep both (reports/architecture.md, "Two networks per tree").
-DEFAULT_EDIT_MODELS = {family: f"runs/FINAL48_live_{family}_s0" for family in TREE_FAMILIES}
+DEFAULT_EDIT_MODELS = {family: f"runs/F28_w128x2_live_{family}" for family in TREE_FAMILIES}
 # 2: models may carry `steer` (style-steered perception, which the app's orientation
 # turns) and `gene_scale` (the first layer's genome-dependent scale).
 # 3: models may carry `edit`, a second network of the same shape for remodelling.

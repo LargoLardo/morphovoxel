@@ -26,58 +26,52 @@ place. A local dashboard trains models, shows growth live, and lets you edit gen
 tree in 3D. A static [web app](#web-app) lets anyone grow the trained trees in their
 browser, on their own GPU.
 
-The short answer: all four tree families grow their base tree reliably (IoU .996–1.000 after
-1,024 steps), genes steer them on about 70% of the voxels they should change (the goal is
-70%), and a grown tree remodels itself when its genes change. No model passes the full
-benchmark yet, which needs every case to pass every gate.
+The short answer: all four tree families grow their base tree reliably (IoU .990–1.000 after
+1,024 steps), genes steer them on 74–81% of the voxels they should change (the goal is 70%
+in every case), and a grown tree remodels itself when its genes change. No model passes the
+full benchmark yet, which needs every case to pass every gate.
 
 ## Website models (December 2026)
 
-Each family's model is trained in three stages:
-1. **A specialist** for the base tree (8,000 updates).
-2. **48,000 gene updates.** Cells read the tree's own frame, genes scale the network's
-   units, there are two 64-unit hidden layers, and the loss gives extra weight to weak
-   genes and the trunk.
+Each family's model is trained in three stages, all with 16 memory channels per voxel and
+two 128-unit hidden layers:
+1. **A specialist** for the base tree (5,000 updates).
+2. **28,000 gene updates**, with the rate decayed over the last quarter. Cells read the
+   tree's own frame, genes scale the network's units, and the loss gives extra weight to
+   weak genes, asymmetry and the trunk.
 3. **4,000 edit updates** (live remodelling).
 
-Broad canopy uses its 28,500-update checkpoint, because the run diverged after 35,000.
-Details are in the [report](reports/architecture.md#final-website-models).
+Details are in the [report](reports/architecture.md#website-models-version-2-16-channels-two-128-unit-layers).
 
 | Family | Gene response | Mean shape IoU | Base IoU | Dead growths (of 140) | Live edit |
 | --- | --- | --- | --- | --- | --- |
-| Weeping | .450 → **.680** | .642 → **.698** | .990 → **.997** | 0 → 0 | .157 → **.608** |
-| Conifer (now tiered) | .589 → **.701** | .807 → **.837** | .921 → **.997** | 0 → 0 | .034 → **.763** |
-| Broad canopy | .496 → **.713** | .634 → **.718** | .989 → **1.000** | 0 → 4 | → **.623** |
-| Branching | .531 → **.665** | .668 → .664 | .966 → **.996** | 6 → 19 | .163 → **.606** |
+| Weeping | .680 → **.805** | .698 → **.841** | .997 → **1.000** | 0 → 0 | .608 → .541 |
+| Conifer | .701 → **.775** | .837 → **.889** | .997 → **1.000** | 0 → 0 | .763 → .753 |
+| Broad canopy | .713 → **.776** | .718 → **.823** | 1.000 → .996 | 4 → **0** | .623 → **.659** |
+| Branching (redesigned) | .665 → **.741** | .664 → **.768** | .996 → .990 | 19 → **2** | .606 → .517 |
 
-The first four columns compare the previous website model with the new gene network. Live
-edit compares the gene network alone with both networks: it is the share of changed voxels
-right 1,024 steps after a gene change on a grown tree (`scripts/live_eval.py`).
+The columns compare the previous website models (8 channels, two 64-unit layers, 48,000
+updates) with these. Branching now grows the redesigned tree (target version 10), so its
+row compares different targets. Live edit is the share of changed voxels right 1,024 steps
+after a gene change on a grown tree, grown by the gene network and remodelled by the edit
+network (`scripts/live_eval.py`).
 
 **Two networks per tree.** A tree grows with its gene network and remodels with an
-edit-trained one. A single network had to trade fresh growth for remodelling; two keep
-both ([report](reports/architecture.md#two-networks-per-tree)).
+edit-trained one. The gene network alone barely remodels (live edit .07–.09, about what
+doing nothing scores); the edit network grows worse from a seed
+([report](reports/architecture.md#two-networks-per-tree)).
 
 **What still fails**
-- **Gene response:** half-size edits (±0.5). Full-size edits mostly pass.
-- **Shape on some cases:** 17–43% of the non-base cases score under .7 IoU, depending on
-  the family, and a few miss the material or connectedness gates.
-- **Dead seeds:** branching and broad canopy lose a few.
+- **Gene response on half-size edits (±0.5):** 28–56% of them pass. Full-size edits now
+  pass in every case for weeping, conifer and broad canopy.
+- **Shape on some cases:** 8–20% of the non-base cases score under .7 IoU, depending on
+  the family.
+- **Remodelling weeping and branching:** their edit networks remodel worse than before,
+  and branching barely returns to its base shape when an edit is undone.
+- **Branching drift:** 21 of its 140 growths still change late in the run.
 
-**Branching redesign.** Target version 10 redraws the branching tree as a broadleaf with a
-rounded crown, so it no longer looks like the broad canopy. The website's branching model
-above still grows the version 9 tree until it is retrained.
-
-**Next models.** A network with 16 memory channels and 128 hidden units matched the website's
-weeping model and beat its branching model in 9,000 updates instead of 48,000, with no dead
-seeds (screened on weeping and branching only). It is
-the candidate for the next models, at 28,000 updates with the rate decayed over the last
-quarter, plus extra weight on the asymmetry gene (+.032 gene response in screening). One or
-two hidden layers is still open: two scored +.028 but cost 1.6× the training and 1.9× the
-browser time ([report](reports/architecture.md#grid-channels-width-and-layers)).
-
-The gate-by-gate counts are in the
-[report](reports/architecture.md#final-website-models).
+**Cost.** The weights are 1.6 MB instead of 470 KB. A WebGPU step at 16^3 takes 0.71 ms
+instead of 0.22; without WebGPU, the JavaScript fallback takes 49 ms instead of 14.
 
 ## Results
 
