@@ -2,7 +2,7 @@
 
 December 2026. Every arm grows the weeping tree from `runs/ABL_specialist` for 8,000
 updates (seed 0) and is scored on the fixed benchmark (140 growths of 1,024 steps,
-protocol and gates unchanged). Unless marked v2, an arm is the ablations' `pair_on`
+protocol 1). Unless marked v2, an arm is the ablations' `pair_on`
 recipe. `scripts/run_architecture.py` trains and scores every arm and writes the
 tables below to `runs/ARCHITECTURE/summary.md`. Single-seed results: intervals are
 paired bootstrap 95% intervals over benchmark cases, so they cover case-to-case
@@ -11,7 +11,8 @@ spread, not seed-to-seed spread.
 The later sections cover the website models built from these results: [two networks per
 tree](#two-networks-per-tree), for live remodelling, and the [final website
 models](#final-website-models) (48,000 updates per family), followed by a preliminary
-[capacity test](#capacity-memory-channels-and-width-preliminary).
+[capacity test](#capacity-memory-channels-and-width-preliminary) and [benchmark protocol
+2](#benchmark-protocol-2-no-peak-state-gate), which drops the peak-state gate.
 
 ## What changed and why
 
@@ -220,7 +221,7 @@ needs every case to pass every gate. Cases passing each gate, old → new:
 | Material accuracy | ≥ .90 | 139 → 134 of 140 | 140 → 140 | 134 → 132 of 140 | 128 → 120 of 140 |
 | Largest connected fraction | ≥ .85 | 116 → 119 of 140 | 140 → 139 of 140 | 139 → 136 of 140 | 119 → 117 of 140 |
 | Late drift | ≤ .05 | 138 → 139 of 140 | 140 → 140 | 136 → 135 of 140 | 138 → 140 of 140 |
-| Peak state | ≤ 4 | fail → fail | fail → fail | fail → fail | fail → fail |
+| Peak state (protocol 1 only) | ≤ 4 | fail → fail | fail → fail | fail → fail | fail → fail |
 | Occupancy within 0–1 | every cell | fail → fail | fail → fail | fail → fail | fail → fail |
 
 Gene response fails almost only on half-size edits:
@@ -376,6 +377,49 @@ fairer comparison. Validation never promoted a `best.pt`.
      of the grid);
    - half precision in the shader;
    - distil the big network into a small one if 32^3 needs it.
+
+## Benchmark protocol 2: no peak-state gate
+
+Protocol 1 required every value of every case to stay within ±4 for all 1,024 steps. Every
+model failed it. On 12 December 2026 the project owner decided to drop it. Protocol 2 keeps
+the finiteness gate, still reports the peak (`max_state`), and changes nothing else: same
+panel, metrics and other gates. Scores are comparable across the two protocols; only the
+pass/fail list loses `state_bounds`.
+
+The evidence is a 20,000-step run of each website network, about 20× the benchmark. It
+uses 8 trees per network: the base genes in 2 styles and 6 random genomes at half range.
+Every 1,000 steps it makes a cut like dragging the app's brush across the crown. In the
+edit runs, the genes change every 2,500 steps and the edit network takes over at the first
+change, as in the app's remodel mode. Peaks are tracked every step, as the benchmark does.
+
+| Network | First 500 steps: hidden / materials / occupancy | Rest of the run: hidden / materials | Non-finite | Trees alive at the end |
+| --- | --- | --- | ---: | ---: |
+| Weeping, grow | 13.4 / 10.3 / −1.5 to 2.8 | 4.5 / 5.0 | 0 | 6/8 |
+| Weeping, grow then edit | 13.4 / 10.3 / −1.5 to 2.8 | 4.8 / 7.1 | 0 | 0/8 |
+| Conifer, grow | 13.8 / 10.2 / −1.1 to 2.4 | 3.4 / 5.0 | 0 | 6/8 |
+| Conifer, grow then edit | 13.8 / 10.2 / −1.1 to 2.4 | 5.7 / 7.4 | 0 | 4/8 |
+| Broad canopy, grow | 14.2 / 12.3 / −1.3 to 2.9 | 4.7 / 9.8 | 0 | 3/8 |
+| Broad canopy, grow then edit | 14.2 / 12.3 / −1.3 to 2.9 | 5.2 / 8.8 | 0 | 0/8 |
+| Branching, grow | 18.2 / 11.7 / −2.1 to 2.7 | 4.0 / 5.7 | 0 | 7/8 |
+| Branching, grow then edit | 18.2 / 11.7 / −2.1 to 2.7 | 4.4 / 5.9 | 0 | 0/8 |
+
+- **The large values are a growth spike.** They happen while a tree grows from its seed,
+  then settle near 4 and do not creep. Cuts and gene changes cause smaller bursts, up to
+  about 10 in the material channels. The benchmark's peaks of 14.5 to 21.5 come from the
+  same spike on extreme genes.
+- **Nothing visible depends on the peak.** The app draws a voxel when its occupancy passes
+  a threshold, never shows hidden values, and computes in 32-bit floats.
+- **Trees die from cuts, not instability.** The models were never trained with damage
+  (`damage_probability` is 0 in every run), so 19 cuts without regrowth wear trees away,
+  and the edit networks grow less well. Regrowth training is deferred.
+- **A gate at 20 would not help.** Unclamped, it trips on the same harmless spike (broad
+  canopy 21.5, branching 21.0); with a clamp at 20 it passes by construction. A clamp
+  (`state_clamp`) also forces occupancy into 0–1, which would pass the occupancy gate, the
+  other gate every model fails for the same early overshoot. A clamp at 4 cost .070 gene
+  response in screening.
+
+Training is unchanged: the magnitude loss, validation ranking and `state_clamp` still use
+the run's `state_limit` (4 by default).
 
 ## Notes on steering for later work
 

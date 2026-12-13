@@ -26,12 +26,20 @@ def test_every_gate_applies_to_every_case_not_the_mean():
     assert summarize(rows())["fresh_passed"]
     for index, field, value, reason in ((0, "iou", .85, "shape_accuracy"), (1, "iou", .65, "shape_accuracy"),
                                         (2, "material", .85, "material_accuracy"), (1, "connected", .8, "connectedness"),
-                                        (1, "late_drift", .06, "late_drift"), (2, "max_state", 4.5, "state_bounds"),
+                                        (1, "late_drift", .06, "late_drift"), (2, "finite", False, "nonfinite"),
                                         (2, "gene_response", .6, "gene_response")):
         case = rows()
         case[index][field] = value
         summary = summarize(case)
         assert not summary["fresh_passed"] and summary["failures"] == [reason], (field, summary["failures"])
+
+
+def test_protocol_2_reports_the_peak_state_without_gating_it():
+    assert benchmark.PROTOCOL["version"] == 2 and benchmark.PROTOCOL["state_limit"] is None
+    case = rows()
+    case[2]["max_state"] = 21.5
+    summary = summarize(case)
+    assert summary["fresh_passed"] and summary["max_state"] == 21.5
 
 
 def test_command_writes_the_report(tmp_path, monkeypatch):

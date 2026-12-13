@@ -31,7 +31,7 @@ class ValidationCriteria:
 
     min_steps: int = 256
     min_recovery_steps: int = 64
-    state_limit: float = 4.0
+    state_limit: float | None = 4.0  # None: no magnitude bound, only finiteness
     occupancy_epsilon: float = 1e-4
     max_occupancy_violation_fraction: float = 0.0
     min_largest_component_fraction: float = 0.85
@@ -44,7 +44,7 @@ class ValidationCriteria:
     min_gene_response_accuracy: float = 0.5
 
     def __post_init__(self) -> None:
-        if self.min_steps < 1 or self.min_recovery_steps < 1 or self.state_limit <= 0 or self.occupancy_epsilon < 0:
+        if self.min_steps < 1 or self.min_recovery_steps < 1 or (self.state_limit is not None and self.state_limit <= 0) or self.occupancy_epsilon < 0:
             raise ValueError("validation step counts and state limit must be positive")
         unit_values = (
             self.max_occupancy_violation_fraction,
@@ -426,7 +426,8 @@ def _safe_metric_values(occupancy: torch.Tensor, target: torch.Tensor) -> dict[s
 
 def _state_safety(states: Sequence[torch.Tensor], layout: StateLayout, criteria: ValidationCriteria) -> dict[str, float]:
     finite = all(bool(torch.isfinite(state).all()) for state in states)
-    sentinel = criteria.state_limit * 2
+    limit = criteria.state_limit
+    sentinel = limit * 2 if limit is not None else 1e6
     maximum = max(float(torch.nan_to_num(state, nan=sentinel, posinf=sentinel, neginf=-sentinel).abs().max()) for state in states)
     occupancies = [state[:, layout.occupancy] for state in states]
     violations = sum(int(((value < -criteria.occupancy_epsilon) | (value > 1 + criteria.occupancy_epsilon) | ~torch.isfinite(value)).sum()) for value in occupancies)
@@ -437,9 +438,9 @@ def _state_safety(states: Sequence[torch.Tensor], layout: StateLayout, criteria:
     )
     return {
         "finite_state": float(finite),
-        "bounded_state": float(finite and maximum <= criteria.state_limit),
+        "bounded_state": float(finite and (limit is None or maximum <= limit)),
         # Graded version of bounded_state for ranking: 1 within the limit, limit/peak beyond it.
-        "state_headroom": float(finite) * min(1.0, criteria.state_limit / max(maximum, 1e-12)),
+        "state_headroom": float(finite) * (1.0 if limit is None else min(1.0, limit / max(maximum, 1e-12))),
         "max_channel_magnitude": maximum,
         "occupancy_range_violation_fraction": violations / count,
         "max_occupancy_range_excess": excess,

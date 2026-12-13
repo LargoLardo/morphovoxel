@@ -348,3 +348,16 @@ def test_seed_survival_counts_seeds_that_die_under_some_fire_sequences():
     one_step = survival(steps=1)
     assert 0 < one_step < 1 and survival(steps=1) == one_step
     assert survival() == 0.
+
+
+def test_criteria_without_a_state_limit_check_only_finiteness():
+    from morphovoxel.validation import _state_safety
+
+    layout = StateLayout(4, 8)
+    state = torch.zeros(1, layout.channels, 4, 4, 4)
+    state[0, -1, 0, 0, 0] = 21.5
+    bounded = _state_safety([state], layout, ValidationCriteria(state_limit=None))
+    assert bounded["bounded_state"] == 1 and bounded["state_headroom"] == 1 and bounded["max_channel_magnitude"] == 21.5
+    assert _state_safety([state], layout, ValidationCriteria())["bounded_state"] == 0
+    state[0, -1, 0, 0, 1] = float("nan")
+    assert _state_safety([state], layout, ValidationCriteria(state_limit=None))["bounded_state"] == 0

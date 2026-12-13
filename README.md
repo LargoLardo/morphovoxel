@@ -60,7 +60,10 @@ both ([report](reports/architecture.md#two-networks-per-tree)).
 
 **What still fails**
 - **Gene response:** half-size edits (±0.5). Full-size edits mostly pass.
-- **Peak state and occupancy:** every model fails both, because the state is unbounded.
+- **Occupancy within 0–1:** every model fails. Occupancy overshoots while a tree grows
+  from its seed. Benchmark protocol 2 dropped the peak-state gate (every value within ±4):
+  the same early spike, invisible in the app and bounded over 20,000 steps
+  ([report](reports/architecture.md#benchmark-protocol-2-no-peak-state-gate)).
 - **Dead seeds:** branching and broad canopy lose a few.
 
 **Branching redesign.** Target version 10 redraws the branching tree as a broadleaf with a
