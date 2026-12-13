@@ -24,7 +24,7 @@ DEVICES = ["cpu",pytest.param("mps", marks=pytest.mark.skipif(
 ))]
 
 NEW_KEYS_OFF = {"state_trajectory_weight": 0.0, "curriculum_hold_iterations": 0, "counterfactual_pair_mean": "all",
-                "damage_scale": "world", "focused_interior_fraction": 0.0}
+                "damage_scale": "world", "focused_interior_fraction": 0.0, "dead_batch_patience": 0}
 
 
 class _Transient(torch.nn.Module):
@@ -181,6 +181,22 @@ def test_training_without_the_new_keys_matches_training_with_them_off(small_vari
     first = torch.load(absent / "checkpoints/latest.pt", map_location="cpu", weights_only=False)["model"]
     second = torch.load(off / "checkpoints/latest.pt", map_location="cpu", weights_only=False)["model"]
     assert all(torch.equal(first[key], second[key]) for key in first)
+
+
+def test_training_stops_once_every_tree_has_been_dead_for_the_patience(small_variation, monkeypatch):
+    from morphovoxel.training import trainer
+
+    real = trainer.rollout
+    def everything_dies(*args, **kwargs):
+        final, frames = real(*args, **kwargs)
+        return final * 0, frames
+    monkeypatch.setattr(trainer, "rollout", everything_dies)
+    with pytest.raises(RuntimeError, match="dead for 2 updates"):
+        train({**small_variation, "run_name": "dead", "iterations": 6, "dead_batch_patience": 2})
+    assert len(pd.read_csv(Path(small_variation["runs_root"]) / "dead" / "logs.csv")) == 2
+    train({**small_variation, "run_name": "patient", "iterations": 3, "dead_batch_patience": 0})
+    with pytest.raises(ValueError, match="dead_batch_patience"):
+        train({**small_variation, "run_name": "bad", "dead_batch_patience": -1})
 
 
 def test_training_logs_the_trajectory_penalty_and_relative_volume(small_variation):

@@ -749,6 +749,13 @@ def train(config: dict) -> Path:
     state_trajectory_weight = float(config.get("state_trajectory_weight", 0.))
     if not np.isfinite(state_trajectory_weight) or state_trajectory_weight < 0:
         raise ValueError("state_trajectory_weight must be finite and nonnegative")
+    # A batch with no living cell gets no gradient through the living mask, and its
+    # reseeds die the same way, so a run whose every tree has died never recovers (a
+    # specialist once trained 33,000 updates at a frozen loss). Stop it instead.
+    dead_batch_patience = config.get("dead_batch_patience", 200)
+    if isinstance(dead_batch_patience, bool) or not isinstance(dead_batch_patience, int) or dead_batch_patience < 0:
+        raise ValueError("dead_batch_patience must be a nonnegative integer (0 turns the check off)")
+    dead_updates = 0
     default_capture_every = max(1, int(maximum) // 12)
     capture_every = max(1, int(config.get("frame_every", default_capture_every)))
     live_preview = bool(config.get("live_preview", False))
@@ -1332,8 +1339,12 @@ def train(config: dict) -> Path:
         final_target, final_materials = target, material
         if not optimizer_update:
             continue
-        # One transfer per optimizer update instead of one per loss component.
-        reported = (torch.stack([accumulated_loss, *accumulated_components.values()]) / accumulation_steps).cpu().tolist()
+        # One transfer per optimizer update instead of one per loss component (and the
+        # dead-batch check rides along).
+        values = torch.stack([accumulated_loss, *accumulated_components.values()]) / accumulation_steps
+        living = (committed_state[:, layout.occupancy].detach().amax() > 0.1).to(values.dtype)
+        *reported, any_alive = torch.cat([values, living[None]]).cpu().tolist()
+        dead_updates = 0 if any_alive else dead_updates + 1
         curriculum_record = curriculum
         records.append({
             "step": step + 1,
@@ -1342,6 +1353,14 @@ def train(config: dict) -> Path:
             **dict(zip(accumulated_components, reported[1:])),
         })
         LOGGER.info("step=%d loss=%.6f", step + 1, reported[0])
+        if dead_batch_patience and dead_updates >= dead_batch_patience:
+            _write_metrics(run / "logs.csv", records)
+            _write_metrics(run / "metrics" / "per_step.csv", records)
+            raise RuntimeError(
+                f"every tree in the batch has been dead for {dead_updates} updates (step {step + 1}): a dead batch "
+                "gets no gradient and its reseeds die the same way, so the run is stopped. Retrain with another "
+                "seed, or set dead_batch_patience: 0 to keep going."
+            )
         if (step + 1) % validation_every == 0 or step + 1 == start + iterations:
             # Make loss terms available while running, including if validation
             # or a later training update fails. Keep live readers off partial CSVs.
