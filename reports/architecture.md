@@ -535,7 +535,7 @@ Scores are benchmark protocol 2 on `latest.pt`; branching is on target version 1
 The previous website models scored .680/.698, .701/.837, .713/.718 and .665/.664 (gene
 response / mean IoU; branching on the version 9 tree). **Two layers won in every family,
 by far more than the grid's +.028**, and lost almost no growths. The 2-layer networks are
-the website's gene networks.
+the website's gene networks, except branching's (below).
 
 Cases passing each gate (2 layers; previous website model in brackets):
 
@@ -616,8 +616,27 @@ compared two different validation panels: the edit stage validates only gene tra
 3. **Branching's new tree is the hardest to restructure:** limb count, length and
    asymmetry change its structure, and its gene network is the weakest of the four.
 
-**Cost.** The four pairs are 1.6 MB instead of 470 KB. A WebGPU step at 16^3 takes 0.71 ms
-instead of 0.22, and the JavaScript fallback 49 ms instead of 14.
+### Branching keeps growing: it ships with one layer
+
+Run to 2,048 steps (twice the benchmark), the 2-layer branching trees do not stay finished.
+The base tree matches its target at step 1,024, sprouts about 45 cells near step 1,300 and
+reaches 268 cells (target 208, IoU .73) by 2,048; larger-crowned genomes grow faster. The
+visible tree sits still while its hidden state climbs steadily (mean |hidden| over living
+cells 1.1 at step 128, 2.4 at 1,280; largest 3.8 to 9.9) until a burst of growth fires. It
+is growth, not flicker (under one voxel changes per step). Training never shows a tree
+much older than about 1,000 steps, so nothing teaches the network to stop counting. The
+other 2-layer networks stay put (weeping's hidden state creeps from 3.4 to 5.1 and levels
+off; conifer adds a few voxels in one case), and so does the 1-layer branching network.
+
+The website therefore uses the 1-layer branching pair: gene response .725, mean IoU .772,
+worst IoU .496, no dead growths and no late drift, against .741, .768, .000, 2 and 21 for
+two layers. With both networks it remodels at .671 (shape after the edit .572, undo .717)
+against .517 (.331, .258), and grows fresh trees at .781 against .790. The real fix is
+training with older trees, or penalising hidden values that keep changing in a finished
+tree.
+
+**Cost.** The four pairs are 1.4 MB instead of 470 KB. A WebGPU step at 16^3 takes 0.71 ms
+(0.38 for branching) instead of 0.22, and the JavaScript fallback 49 ms instead of 14.
 
 ## Notes on steering for later work
 

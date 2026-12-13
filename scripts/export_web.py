@@ -28,10 +28,15 @@ ROOT = Path(__file__).resolve().parents[1]
 # last quarter. Each beat the previously published model on gene response and shape IoU
 # (reports/architecture.md). The Facing slider turns them.
 DEFAULT_MODELS = {family: f"runs/F28_w128x2_gene_{family}" for family in TREE_FAMILIES}
+# Branching uses one 128-unit layer: its two-layer network keeps growing after about 1,300
+# steps (a hidden value climbs until it sets off new growth); the one-layer pair stays put,
+# grows as well and remodels better.
+DEFAULT_MODELS["branching"] = "runs/F28_w128x1_gene_branching"
 # The network the app switches to once genes change on a grown tree. Trained on live
 # edits, it remodels far better than the growth network, but grows worse from a seed;
 # the two together keep both (reports/architecture.md, "Two networks per tree").
 DEFAULT_EDIT_MODELS = {family: f"runs/F28_w128x2_live_{family}" for family in TREE_FAMILIES}
+DEFAULT_EDIT_MODELS["branching"] = "runs/F28_w128x1_live_branching"
 # 2: models may carry `steer` (style-steered perception, which the app's orientation
 # turns) and `gene_scale` (the first layer's genome-dependent scale).
 # 3: models may carry `edit`, a second network of the same shape for remodelling.

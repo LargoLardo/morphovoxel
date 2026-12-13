@@ -34,7 +34,7 @@ full benchmark yet, which needs every case to pass every gate.
 ## Website models (December 2026)
 
 Each family's model is trained in three stages, all with 16 memory channels per voxel and
-two 128-unit hidden layers:
+two 128-unit hidden layers (one for branching, below):
 1. **A specialist** for the base tree (5,000 updates).
 2. **28,000 gene updates**, with the rate decayed over the last quarter. Cells read the
    tree's own frame, genes scale the network's units, and the loss gives extra weight to
@@ -48,7 +48,7 @@ Details are in the [report](reports/architecture.md#website-models-version-2-16-
 | Weeping | .680 → **.805** | .698 → **.841** | .997 → **1.000** | 0 → 0 | .608 → .541 |
 | Conifer | .701 → **.775** | .837 → **.889** | .997 → **1.000** | 0 → 0 | .763 → .753 |
 | Broad canopy | .713 → **.776** | .718 → **.823** | 1.000 → .996 | 4 → **0** | .623 → **.659** |
-| Branching (redesigned) | .665 → **.741** | .664 → **.768** | .996 → .990 | 19 → **2** | .606 → .517 |
+| Branching (redesigned) | .665 → **.725** | .664 → **.772** | .996 → **1.000** | 19 → **0** | .606 → **.671** |
 
 The columns compare the previous website models (8 channels, two 64-unit layers, 48,000
 updates) with these. Branching now grows the redesigned tree (target version 10), so its
@@ -64,13 +64,16 @@ doing nothing scores); the edit network grows worse from a seed
 **What still fails**
 - **Gene response on half-size edits (±0.5):** 28–56% of them pass. Full-size edits now
   pass in every case for weeping, conifer and broad canopy.
-- **Shape on some cases:** 8–20% of the non-base cases score under .7 IoU, depending on
+- **Shape on some cases:** 8–19% of the non-base cases score under .7 IoU, depending on
   the family.
-- **Remodelling weeping and branching:** their edit networks remodel worse than before,
-  and branching barely returns to its base shape when an edit is undone.
-- **Branching drift:** 21 of its 140 growths still change late in the run.
+- **Remodelling weeping:** its edit network remodels worse than before (.541 against .608).
 
-**Cost.** The weights are 1.6 MB instead of 470 KB. A WebGPU step at 16^3 takes 0.71 ms
+**Branching uses one hidden layer.** Its two-layer network kept growing after about 1,300
+steps: a hidden value climbs steadily in the finished tree until it sets off new growth.
+The one-layer pair stays put to 2,048 steps, grows about as well, and remodels better
+([report](reports/architecture.md#website-models-version-2-16-channels-two-128-unit-layers)).
+
+**Cost.** The weights are 1.4 MB instead of 470 KB. A WebGPU step at 16^3 takes 0.71 ms
 instead of 0.22; without WebGPU, the JavaScript fallback takes 49 ms instead of 14.
 
 ## Results
