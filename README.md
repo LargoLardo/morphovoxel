@@ -29,10 +29,6 @@ The repository has three parts: the training code and a fixed benchmark, a local
 for training and inspecting models, and a static [web app](#web-app) that grows the trained
 trees in the browser, on the visitor's own GPU.
 
-<p align="center">
-  <img src="docs/assets/web.png" alt="The web app with a grown branching tree and its gene sliders" width="90%">
-</p>
-
 ## Results
 
 The models on the website, against the ones they replaced. Each is scored by the fixed
