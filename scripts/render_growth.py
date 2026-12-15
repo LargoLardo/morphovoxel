@@ -61,8 +61,8 @@ def main() -> None:
         margin = size * 2.5 / 16
         axis.set_xlim(margin, size - margin)
         axis.set_ylim(margin, size - margin)
-        axis.set_zlim(1, size - 2)
-        axis.set_box_aspect((11, 11, 13), zoom=1.25)
+        axis.set_zlim(1, size)  # up to the grid's top: a full crown reaches it
+        axis.set_box_aspect((11, 11, 15), zoom=1.25)
         axis.view_init(elev=18, azim=-60)
         axis.set_axis_off()
         axis.set_title(f"step {step:,}", color="#8b949e", fontsize=12, y=-.06)

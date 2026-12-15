@@ -5,140 +5,163 @@
   <img alt="python 3.11+" src="https://img.shields.io/badge/python-3.11%2B-orange?logo=python&logoColor=white">
   <a href="https://pytorch.org"><img alt="PyTorch 2.2+" src="https://img.shields.io/badge/PyTorch-2.2%2B-EE4C2C?logo=pytorch&logoColor=white"></a>
   <img alt="runs on CUDA, Apple Metal or CPU" src="https://img.shields.io/badge/runs%20on-CUDA%20%7C%20Apple%20Metal%20%7C%20CPU-blue">
-  <a href="#results"><img alt="base tree IoU 0.97" src="https://img.shields.io/badge/base%20tree%20IoU-0.97-brightgreen"></a>
+  <a href="#results"><img alt="gene response 0.72-0.81" src="https://img.shields.io/badge/gene%20response-0.72%E2%80%930.81-brightgreen"></a>
 </p>
 
 <p align="center">
-  <img src="docs/assets/growth.png" alt="A weeping tree growing from one voxel, shown at steps 0, 4, 8, 12, 16, 24 and 1,024" width="100%">
+  <img src="docs/assets/growth.png" alt="A branching tree growing from one voxel, shown at steps 0, 4, 8, 12, 16, 24 and 1,024" width="100%">
   <br>
-  <sub>A weeping tree growing from a single cell. Trunk and roots are brown, branches tan, leaves green.</sub>
+  <sub>A branching tree growing from a single cell. Trunk and roots are brown, branches tan, leaves green.</sub>
 </p>
 
 Can a tree grow from a single cell if every voxel follows the same small rule, and can a
 few genes decide what kind of tree it becomes?
 
-MorphoVoxel trains 3D neural cellular automata (NCAs) on a 16×16×16 grid. Each voxel sees
-only its 3×3×3 neighbourhood and runs the same small learned network, which adds an update
-to its own state. A genome steers the result: a tree family (branching, conifer, broad
-canopy or weeping), continuous genes such as height, canopy spread and branch angle, and a
-style seed. Genes can also be changed on a fully grown tree, which then remodels itself in
-place. A local dashboard trains models, shows growth live, and lets you edit genes on a
-tree in 3D. A static [web app](#web-app) lets anyone grow the trained trees in their
-browser, on their own GPU.
+MorphoVoxel trains 3D neural cellular automata (NCAs) on a 16×16×16 grid. Each voxel holds
+a small state (occupancy, four material channels and 16 hidden "memory" channels), sees only
+its 3×3×3 neighbourhood, and runs the same learned network to update itself. Nothing tells
+a cell where it is; the tree emerges from local rules. A genome steers the result: a tree
+family (branching, conifer, broad canopy or weeping), nine continuous genes such as height,
+branch angle and canopy spread, and a style seed. Genes can also change on a fully grown
+tree, which then remodels itself in place.
 
-The short answer: all four tree families grow their base tree reliably (IoU .990–1.000 after
-1,024 steps), genes steer them on 74–81% of the voxels they should change (the goal is 70%
-in every case), and a grown tree remodels itself when its genes change. No model passes the
-full benchmark yet, which needs every case to pass every gate.
+The repository has three parts: the training code and a fixed benchmark, a local dashboard
+for training and inspecting models, and a static [web app](#web-app) that grows the trained
+trees in the browser, on the visitor's own GPU.
 
-## Website models (December 2026)
-
-Each family's model is trained in three stages, all with 16 memory channels per voxel and
-two 128-unit hidden layers (one for branching, below):
-1. **A specialist** for the base tree (5,000 updates).
-2. **28,000 gene updates**, with the rate decayed over the last quarter. Cells read the
-   tree's own frame, genes scale the network's units, and the loss gives extra weight to
-   weak genes, asymmetry and the trunk.
-3. **4,000 edit updates** (live remodelling).
-
-Details are in the [report](reports/architecture.md#website-models-version-2-16-channels-two-128-unit-layers).
-
-| Family | Gene response | Mean shape IoU | Base IoU | Dead growths (of 140) | Live edit |
-| --- | --- | --- | --- | --- | --- |
-| Weeping | .680 → **.805** | .698 → **.841** | .997 → **1.000** | 0 → 0 | .608 → .541 |
-| Conifer | .701 → **.775** | .837 → **.889** | .997 → **1.000** | 0 → 0 | .763 → .753 |
-| Broad canopy | .713 → **.776** | .718 → **.823** | 1.000 → .996 | 4 → **0** | .623 → **.659** |
-| Branching (redesigned) | .665 → **.725** | .664 → **.772** | .996 → **1.000** | 19 → **0** | .606 → **.671** |
-
-The columns compare the previous website models (8 channels, two 64-unit layers, 48,000
-updates) with these. Branching now grows the redesigned tree (target version 10), so its
-row compares different targets. Live edit is the share of changed voxels right 1,024 steps
-after a gene change on a grown tree, grown by the gene network and remodelled by the edit
-network (`scripts/live_eval.py`).
-
-**Two networks per tree.** A tree grows with its gene network and remodels with an
-edit-trained one. The gene network alone barely remodels (live edit .07–.09, about what
-doing nothing scores); the edit network grows worse from a seed
-([report](reports/architecture.md#two-networks-per-tree)).
-
-**What still fails**
-- **Gene response on half-size edits (±0.5):** 28–56% of them pass. Full-size edits now
-  pass in every case for weeping, conifer and broad canopy.
-- **Shape on some cases:** 8–19% of the non-base cases score under .7 IoU, depending on
-  the family.
-- **Remodelling weeping:** its edit network remodels worse than before (.541 against .608).
-
-**Branching uses one hidden layer.** Its two-layer network kept growing after about 1,300
-steps: a hidden value climbs steadily in the finished tree until it sets off new growth.
-The one-layer pair stays put to 2,048 steps, grows about as well, and remodels better
-([report](reports/architecture.md#website-models-version-2-16-channels-two-128-unit-layers)).
-
-**Cost.** The weights are 1.4 MB instead of 470 KB. A WebGPU step at 16^3 takes 0.71 ms
-instead of 0.22; without WebGPU, the JavaScript fallback takes 49 ms instead of 14.
+<p align="center">
+  <img src="docs/assets/web.png" alt="The web app with a grown branching tree and its gene sliders" width="90%">
+</p>
 
 ## Results
 
-These are the ablations that chose the training recipe: 8,000-update weeping arms. The website models are [above](#website-models-december-2026).
+The models on the website, against the ones they replaced. Each is scored by the fixed
+benchmark: 140 growths of 1,024 steps covering the base tree, each of eight shape genes at
+−1, −0.5, +0.5 and +1, and two combined edits, across two styles and two random seeds.
 
-Each weeping arm starts from the same specialist (8,000 updates from scratch) and trains for
-another 8,000 updates with three training seeds; `live` continues from each `pair_on` checkpoint. Each final checkpoint is scored
-on the fixed benchmark: 140 growths of 1,024 steps each, covering the base tree,
-each of the eight shape genes at −1, −0.5, +0.5 and +1, and two combined edits, across two
-styles and two random seeds. Values are means over the three seeds. Intervals are paired
-bootstrap 95% intervals over benchmark cases and seeds.
+| Family | Gene response | Mean shape IoU | Worst shape IoU | Base IoU | Dead growths | Live edit |
+| --- | --- | --- | --- | --- | --- | --- |
+| Weeping | .680 → **.805** | .698 → **.841** | .423 → **.525** | .997 → **1.000** | 0 → 0 | .608 → .541 |
+| Conifer | .701 → **.775** | .837 → **.889** | .568 → **.641** | .997 → **1.000** | 0 → 0 | .763 → .753 |
+| Broad canopy | .713 → **.776** | .718 → **.823** | .000 → **.576** | 1.000 → .996 | 4 → **0** | .623 → **.659** |
+| Branching | .665 → **.725** | .664 → **.772** | .000 → **.496** | .996 → **1.000** | 19 → **0** | .606 → **.671** |
 
-| Arm | What changes | Gene response | Mean shape IoU | Base IoU | Live-edit accuracy |
-| --- | --- | ---: | ---: | ---: | ---: |
-| `pair_on` | the default recipe | .365 | .525 | .974 | .446 |
-| `pair_off` | no paired-gene loss | .223 | .544 | .960 | |
-| `voxel_weight` | the paired loss's voxel weighting, without comparing pairs | .376 | .536 | .957 | |
-| `rehearsal_off` | no base-rehearsal batches | .435 | .461 | .616 | |
-| `live` | `pair_on`, then trained on live gene edits | .400 | .491 | .978 | .567 |
+- **Gene response** is accuracy on exactly the voxels a gene change should alter. The goal
+  is .70 in every case, not on average.
+- **Live edit** is the same accuracy 1,024 steps after a gene change on an already grown
+  tree, grown by the gene network and remodelled by the edit network (below).
+- Branching was redrawn in this round (target version 10), so its row compares two
+  different trees.
 
-**The paired loss is what teaches the genes, and it works by weighting, not by comparison.**
-Training batches hold pairs of trees that differ in one gene, with extra loss on the voxels
-where their targets differ. This raises gene response by +0.142 [+0.119, +0.167] over
-`pair_off`, at a small cost in shape IoU (−0.019 [−0.025, −0.012]). The voxel weighting alone
-accounts for all of it: `voxel_weight` never compares the two members of a pair, yet beats
-`pair_off` by +0.153 [+0.130, +0.176], and `pair_on` does no better than it (−0.011 [−0.022,
-−0.000]). The gain is largest for genes that change few voxels (Spearman −0.90 between
-voxels changed and gain). Canopy spread, which changes 55 voxels, gains +0.35. Height, which
-changes 226, gains nothing.
+**What still fails.** No model passes every gate in every case yet.
+- **Half-size edits.** Full-size edits (±1) now pass in every case for weeping, conifer
+  and broad canopy, and in 88% for branching. Half-size edits (±0.5) pass only 28–56% of
+  the time.
+- **Some shapes.** 8–19% of the non-base cases score under .70 IoU, depending on the family.
+- **Weeping remodels worse than before.** Fresh growth improved a lot, but its edit network
+  lost ground.
 
-**Base rehearsal is what keeps the original tree.** Without the one-in-four batches that
-replay the original tree, gene response rises to .435, but the original tree falls from
-.974 to .616 IoU (`pair_on` − `rehearsal_off` on base cases of both styles: +0.221 [+0.139,
-+0.300]).
+Conifer is closest to passing: it fails only shape (12 cases) and gene response.
 
-**Training on live edits improves live edits, but not enough yet.** Gene edits made to a
-grown tree reach 56.7% accuracy after `live` training, up from 44.6% (+0.122 [+0.090,
-+0.157] over 96 edits), and the base tree is unharmed. The goal is 70%.
+**What it costs.** The four pairs of networks are 1.4 MB, up from 470 KB. With WebGPU a step
+takes 0.71 ms at 16³ (0.38 for branching), up from 0.22. That is still far faster than the
+app needs. The JavaScript fallback for browsers without WebGPU takes 49 ms per step, up from 14.
 
-**The paired loss helps every family, once dead seeds are set aside.** Repeating
-`pair_on` against `pair_off` from each family's own specialist raises gene response for
-branching by +0.090 [+0.061, +0.118], conifer by +0.105 [+0.086, +0.122] and broad canopy
-by +0.141 [+0.118, +0.164], counting cases where both trees survived. Counting dead trees,
-conifer `pair_on` looks far worse (−0.228 IoU). That gap comes from two seeds in which 63
-and 68 of 140 growths died. Among trees that survived, the cost is −0.031 [−0.043, −0.019].
+The full results, including gate-by-gate counts, are in
+[reports/architecture.md](reports/architecture.md#website-models-version-2-16-channels-two-128-unit-layers).
 
-**Seeds die, and averages hide it.** A seed that loses its last live voxel can never
-regrow. Deaths happen in the first few growth steps and depend on which cells the random
-update mask fires, so a check that grows each tree once can miss them. Branching runs lost
-11 to 84 of their 140 benchmark growths, in both arms. The ablation summary now counts
-dead cases separately. The trainer's retention guard now grows each base tree from 64
-fresh seeds and rejects checkpoints under which more of them die.
+## How it works
 
-### Where it stands
+**The update rule.** Each step, every cell perceives its neighbourhood through fixed 3×3×3
+filters and feeds that, together with the genome, to a small per-cell network. The network
+proposes a change to the cell's state, which is applied to a random half of the cells (a
+stochastic update, so cells cannot rely on synchronised clocks). Only cells next to living
+tissue can change, and cells cut off from all life die. The genome enters twice: as an
+input, and as a per-unit scale on the first layer, so genes can switch whole features on or
+off. Cells also read their surroundings in a frame turned by the style seed, so one rule
+grows every orientation.
 
-The prototype passes when every gate holds in every benchmark case, on the benchmark's seeds
-and on its held-out confirmation seeds, and the trees also pass a visual check. The gates
-are defined in [`morphovoxel/benchmark.py`](morphovoxel/benchmark.py). Benchmark protocol 2
-gates only what you can see, plus finite values; why the peak-state and occupancy gates were
-dropped is in the [report](reports/architecture.md#benchmark-protocol-2-no-peak-state-or-occupancy-gate). The current models'
-status is [above](#website-models-december-2026). Full ablation tables:
-[reports/ablations.md](reports/ablations.md).
+**Network size.** The website networks have 16 hidden channels and two 128-unit hidden
+layers (one for branching). That is 36,757 weights per network, against 11,213 before.
+Capacity turned out to matter more than training length. A 16-channel, 128-wide network
+matched the old 48,000-update model in 9,000 updates. At 28,000 updates, two layers gave
+higher gene response than one in every family that trained.
 
-## Quick start to train your own model
+**Training stages.** Every family goes through three stages:
+1. **Specialist.** 5,000 updates on the base tree from scratch.
+2. **Gene stage.** 28,000 updates on varied genomes, with the learning rate held for three
+   quarters and then decayed. Without the decay, long runs spiked late, and one diverged.
+3. **Edit stage.** 4,000 updates on gene changes applied to grown trees.
+
+**Two networks per tree.** A network trained to grow well barely remodels: its gene network
+alone scores .07–.09 on live edits, the same as leaving the tree untouched. A network
+fine-tuned to remodel grows worse from a seed. So each tree uses two networks. It grows with
+the gene network and switches to the edit network when its genes change. Both run the same
+rule on the same state.
+
+**What the ablations showed:**
+- **Paired one-gene examples teach the genes.** Training batches hold pairs of trees that
+  differ in one gene, with extra loss on the voxels where their targets differ. This raised
+  gene response by +0.14. The weighting alone accounts for all of it; comparing the pair
+  adds nothing. It matters most for genes that change few voxels.
+- **Base rehearsal protects the original tree.** Replaying it in one batch in four keeps its
+  IoU at .97. Without that it falls to .62.
+- **Seeds die, and averages hide it.** A seed that loses its last living cell in its first
+  steps can never regrow. The benchmark counts dead growths separately. The trainer rejects
+  checkpoints that lose more fresh seeds, and stops a run outright once every tree in its
+  batch has been dead for 200 updates.
+- **Trees must be trained to stay finished.** Training never shows a tree much older than
+  about 1,000 steps. The two-layer branching network kept a hidden counter running in the
+  finished tree, until it set off new growth after about 1,300 steps. The one-layer network
+  stays put, so branching ships with it.
+
+Ablation tables are in [reports/ablations.md](reports/ablations.md). Architecture, capacity,
+screening and speed studies are in [reports/architecture.md](reports/architecture.md).
+
+## Benchmark
+
+```sh
+.venv/bin/python -m morphovoxel.benchmark runs/<run>/checkpoints/latest.pt --output runs/<run>/benchmark.json
+```
+
+A model passes when every case passes every gate, not on average:
+- base-tree IoU ≥ .90 (style 42) and every other case ≥ .70;
+- material accuracy ≥ .90;
+- largest connected component ≥ 85% of the tree;
+- late drift (steps 896 to 1,024) ≤ .05;
+- gene response ≥ .70;
+- finite state.
+
+If the fresh growths pass, it also runs long live-edit sessions. `--confirmation` scores
+held-out seeds; keep them for a final claim, never for choosing between models.
+
+The benchmark is at **protocol 2**. Protocol 1 also required every state value to stay
+within ±4 and occupancy within 0–1. Every model failed both, on values the app never shows.
+Over 20,000 steps of growth, cuts and edits, states spike only while a tree grows from its
+seed, then settle and stay bounded. Both values are still reported
+([details](reports/architecture.md#benchmark-protocol-2-no-peak-state-or-occupancy-gate)).
+
+## Web app
+
+The app in [`web/`](web/) grows the published trees with no server. Pick a tree (branching
+is the default) and move the gene sliders. Each change either regrows the tree from a seed
+or reshapes the grown tree in place. You can also cut the tree and watch it react, or turn
+it with the Facing slider. Every step runs on the visitor's GPU through WebGPU, with a
+JavaScript fallback.
+
+```sh
+cd web
+npm install
+npm run dev      # local server with hot reload
+npm run build    # static site in web/dist
+```
+
+The published weights are `web/public/models.json`. `scripts/export_web.py` rebuilds it from
+the runs named at the top of that script. Use `--model FAMILY=RUN` or `--edit FAMILY=RUN` to
+swap one in. The export refuses checkpoints that have changed since their benchmark, or that
+were benchmarked on an older version of their tree.
+
+## Quick start
 
 Requires Python 3.11 or newer.
 
@@ -149,142 +172,96 @@ python3 -m venv .venv
 .venv/bin/python -m morphovoxel.ui --open   # dashboard at http://127.0.0.1:8765
 ```
 
-On Windows, use `.venv\Scripts\python` and backslashes in paths. Run all commands from the repository root.
+On Windows, use `.venv\Scripts\python`. `device: auto` picks CUDA, then Apple Metal, then
+CPU. For CUDA, install a CUDA build of PyTorch from the
+[official selector](https://pytorch.org/get-started/locally/).
 
-`device: auto` picks CUDA, then Apple Metal (MPS), then CPU. Metal runs are seeded but not bit-for-bit deterministic, so repeated runs, and runs on different devices, can differ slightly.
+**The dashboard** trains models stage by stage, with live previews and pause, resume and
+stop for each job. It opens any run in a 3D viewer, where you can play growth, compare it
+with its target, cut the tree, and edit genes and environment in the Genome and Environment
+Labs. It also runs long stability evaluations and keeps an archive of saved genomes.
 
-## Dashboard
-
-The sidebar has two groups.
-
-- **Train** goes through the four stages in order: specialist, tree family, regeneration and environment. Each stage has its own colour, used on its sidebar number, page heading, run tags and job tags. A stage page has a form for a new run and a list of that stage's runs and jobs. The form is grouped into *What to train* (preset, tree type, curriculum, starting checkpoint), *Run* (name, device, live preview) and *Advanced* (quick settings and the full YAML config, both collapsed). Each run is one row; its settings and the delete action are behind ⋯.
-- **Inspect** has three pages:
-  - **View Checkpoints** opens a run in a 3D viewer, with controls grouped into *Open*, *Grow* and *Edit*. Play or step growth, compare it with its training target, then choose *Damage / erase* and click or drag on the tree to cut it and watch it regrow. *Edit genes* and *Edit environment* open the Tree Genome Lab and Environment Lab, which edit, validate and archive genomes.
-  - **Stability Evaluation** runs a long pass/fail test.
-  - **Variant Archive** lists saved genomes.
-
-Explanations sit behind the small **?** next to a label. Hover over it, focus it with the keyboard, or tap it on a phone; Escape closes it. The dashboard follows the system's light or dark theme and works at phone width.
-
-- Every active job has Pause, Resume and Stop. Pause keeps the process in memory; it is not a checkpoint, so shutting down still requires resuming from one.
-- On macOS and Linux, restarting the dashboard reconnects running and paused jobs.
-
-## Training pipeline
-
-| Stage | Preset | Starts from |
-|---|---|---|
-| 1. Specialist: one tree type, learned from scratch | `tree_specialist.yaml` | nothing |
-| 2. Tree family: basic families, then gene variation | `tree_family.yaml` | specialist `best.pt` |
-| 3. Regeneration: training on damaged mature trees | `tree_regeneration.yaml` | family `best.pt` |
-| 4. Environment: randomized light, water, obstacles and wind | `tree_environment.yaml` | regeneration `best.pt` |
+## Training
 
 ```sh
-.venv/bin/python -m morphovoxel.train --config configs/tree_specialist.yaml        # one stage
-.venv/bin/python scripts/run_full_experiment.py --config configs/full_experiment.yaml   # all four; stops on the first failure
+.venv/bin/python -m morphovoxel.train --config configs/tree_specialist.yaml            # one stage
+.venv/bin/python scripts/run_full_experiment.py --config configs/full_experiment.yaml   # the preset chain
 ```
 
-- Run stages in order, or point a config at a compatible checkpoint. Mismatched model shapes are rejected, never reinterpreted.
-- Set `tree_genome.family` (`branching`, `conifer`, `broad_canopy` or `weeping`) to choose the specialist's tree type.
-- `configs/smoke_tree_*.yaml` are tiny CPU checks of the pipeline; they don't produce useful models.
+| Preset | Trains | Starts from |
+| --- | --- | --- |
+| `tree_specialist.yaml` | one tree type from scratch (`tree_genome.family`) | nothing |
+| `tree_family.yaml` | the four families, then gene variation | a specialist |
+| `tree_regeneration.yaml` | regrowth after damage | a family model |
+| `tree_environment.yaml` | randomised light, water, obstacles and wind | a regeneration model |
 
-**Handoffs.** `initialize_from_checkpoint` copies weights, converting a specialist if needed, and starts a fresh optimizer, pool and curriculum; use it to switch curricula. `resume` continues the same curriculum with its saved optimizer, pool, random state and progress. The two are mutually exclusive.
+The website models skip the last two stages. They train a single family's gene model from
+its specialist, with the recipe in `scripts/run_architecture.py` plus the settings above.
+`configs/smoke_tree_*.yaml` are tiny CPU checks of the pipeline.
 
-**Run names.** Use a new `run_name` for each experiment. An existing run directory can only be reused by resuming a checkpoint from that same run.
-
-**Recovering an interrupted run:** set `resume` to its `checkpoints/latest.pt`, remove the initialization settings, and set `iterations` to the number of additional updates.
-
-### Curricula (`family_curriculum`)
+**Curricula** (`family_curriculum`):
 
 | Value | Teaches |
-|---|---|
-| `full` (preset default) | basic families for the first 25% of updates, then gene variation |
+| --- | --- |
+| `full` | basic families for the first quarter, then gene variation |
 | `basics` | the four families with neutral genes |
-| `variation` | gene and style variation; the gene range widens from ±0.15 to ±1 by 45% of the budget |
+| `variation` | gene and style variation, widening from ±0.15 to ±1 |
 | `transition` | switching a grown tree to another family in place |
 | `gene_transition` | editing one gene on a grown tree in place, and back |
 
-The input checkpoint sets the scope: a specialist trains only its tree type, and a family checkpoint trains all four. Variation and gene transitions inherit the checkpoint's architecture. A typical chain is specialist → basic families → variation → family transitions → gene transitions → regeneration. Use a new run name for each handoff.
+**Handoffs.** `initialize_from_checkpoint` copies weights and starts a fresh optimizer, pool
+and curriculum; use it to move between stages. `resume` continues the same run with its
+saved optimizer, pool and random state. To recover an interrupted run, set `resume` to its
+`checkpoints/latest.pt` and `iterations` to the updates still owed. Give every new
+experiment its own `run_name`. Mismatched model shapes are rejected, never reinterpreted.
 
-## How training works
+**Checkpoint selection.** `best.pt` is promoted only when the original tree keeps its IoU
+and material accuracy within 0.05 of where it started, and no more fresh seeds die than
+before. Gene-transition candidates must also survive long live-edit sessions. `best.pt` may
+not exist if nothing qualifies.
 
-- **Paired one-gene examples.** Variation batches hold pairs that share style, environment, damage and random update mask, while exactly one gene differs. An extra loss on the voxels where the pair's targets differ, normalized per pair, makes genes with small visible effects count. `counterfactual_weight` sets its weight.
-- **Base rehearsal.** One variation batch in four replays the original tree from its own pool. Gene-transition batches split 25% live edits, 25% continued growth, 25% base rehearsal and 25% earlier variation.
-- **Retention guard.** The original tree is measured before training. `best.pt` is promoted only if every base and variation group stays within `transition_retention_tolerance: 0.05` of its starting IoU and material accuracy. Each base tree is also grown from 64 fresh seeds for 32 steps, and no more of them may die than did at the start. Gene-transition candidates must also pass long live-edit sessions: grow for 512 steps, then set each gene to +1, then −1, then back to base, running 1,024 steps after each edit.
-- **Checkpoints.** `latest.pt` is saved every `validation_every` updates and at the end. `best.pt` may not exist if no candidate passes. Even when it exists, check that its validation report says `accepted: true` before treating it as stable.
-
-## Useful settings
+**Settings worth knowing:**
 
 | Setting | Effect |
-|---|---|
-| `configs/tree_family_finetune.yaml` | 1,000-update fine-tune at learning rate 1e-4 for a plateaued variation checkpoint |
-| `retain_initialized_base: true` | also protects the input checkpoint's base-shape gains |
-| `gene_focus_weights: {height: 4, branch_length: 2}` | extra paired examples for chosen genes (integer weights 1–16) |
-| `hidden_layers: [32, 32]` | multi-layer update network; overrides `model_width` |
-| `gradient_accumulation: true`, `gradient_accumulation_steps: N` | larger effective batch at the same memory |
-| `loss_weights: {occupancy_range_peak: 0.1}` | extra penalty on the worst occupancy-range violation |
-| `seed_stability_weight`, `seed_stability_steps` | penalize state blow-up in the first growth steps |
-| `counterfactual_weight: 0`, `counterfactual_loss_mode: changed_voxels`, `base_rehearsal: false` | ablation switches |
-| `damage_scale: organism` | damage severity is a share of the tree, not the grid; the regeneration and environment presets set it |
-| `gene_modulation: true` | genes also scale each first-layer unit instead of only shifting it; starts as exactly the input specialist (gene models only) |
-| `hidden_layers: [64, 64]`, `deepen_initialization: true` | start a deeper gene model from a one-layer specialist; the added layer begins as the identity |
-| `steer_style: true` | cells read x/y gradients in the frame their style turns the tree to, so one rule grows every orientation (exact for quarter turns); the four fixed styles and both benchmark styles are quarter turns of each other. The web app's Facing slider adds an angle to that frame. Not yet available with environment context, whose wind and gravity arrows would need turning too |
-| `configs/tree_family_v3.yaml` | the `pair_on` recipe with `steer_style` and `gene_modulation`, the best arm of the architecture comparison ([reports/architecture.md](reports/architecture.md)) |
-| `loss_weights: {cldice: 0.5}` | centreline (clDice) overlap: losing a thin branch costs its share of the tree's centreline instead of its few voxels. Meant for grids above 16^3 |
-| `active_blocks: 4` | during training, run the per-cell network only on 4^3 blocks that hold living cells; same results as dense (tested to float rounding). For grids above 16^3: at 32^3, 1.22x faster per update and a third to a half less GPU memory; at 16^3 it is slower. Specialists and gene models; validation and the benchmark stay dense |
-| `initialize_from_checkpoint` on a specialist | start from another specialist's weights with a fresh pool and optimizer, for example a 32^3 specialist from a 16^3 one (the rule does not depend on grid size). At 32^3, keeping the 16^3 `rollout_steps` and `persistence_steps` also trained faster in a short study ([reports/architecture.md](reports/architecture.md)) |
-| `state_clamp: true` | clamps occupancy to [0, 1] and other channels to ±`state_limit` after every step, so the state-bounds and occupancy-range gates hold by construction |
+| --- | --- |
+| `hidden_channels`, `hidden_layers: [128, 128]` | state memory and network size (`hidden_layers` overrides `model_width`) |
+| `gene_modulation: true`, `steer_style: true` | genes scale first-layer units; cells read the style-turned frame |
+| `scheduler: {kind: cosine, total: 28000, start: 21000, min_factor: 0.1}` | hold the rate, then decay it to 10% over the last quarter |
+| `counterfactual_weight`, `gene_focus_weights: {asymmetry: 2}` | paired-gene loss weight; extra pairs for chosen genes |
+| `dead_batch_patience` | stop once the whole batch has been dead this many updates (200; 0 disables) |
+| `state_clamp: true` | clamp occupancy to 0–1 and other channels to ±`state_limit` every step (the web app cannot run clamped models yet) |
+| `active_blocks: 4` | skip empty 4³ blocks during training; faster at 32³, slower at 16³ |
+| `damage_probability`, `damage_types` | practise regrowth after cuts (off in the website models) |
 
-## Evaluation
+**On Apple GPUs**, training compiles the perception and loss kernels with `torch.compile`,
+which runs about 2.3× faster (turn it off with `MORPHOVOXEL_MPS_COMPILE=0`).
+`MORPHOVOXEL_METAL_FUSED=1` adds hand-written Metal kernels for the network. They are
+opt-in: 1.39× faster per update at the old size and 1.11× at the current one, and any error
+falls back to the standard path. Metal runs are seeded but not bit-for-bit deterministic.
 
-**Training validation.** Validation grows fixed genome panels for 256 or more steps: boundary, random, interpolated and mutated genomes, plus each shape gene at ±0.75. It then removes a quarter of each tree and lets it regrow. It checks:
-- finite, bounded state; connectedness; drift;
-- target IoU and material accuracy; damage recovery;
-- `gene_response_accuracy`: accuracy on exactly the voxels that should change between paired genomes.
+## Outputs and compatibility
 
-**Fixed benchmark.** It scores any 16³ single-tree gene checkpoint on 140 rollouts of 1,024 steps each: the base tree, 8 genes at four values and 2 combined edits, across two styles and two random seeds.
+Each `runs/<name>/` holds the exact config, checkpoints (`latest.pt`, `best.pt`), loss logs,
+validation results, rollouts and renders. `runs/` is not tracked by git; results worth
+keeping go in `reports/`. `scripts/render_growth.py runs/<run> out.png` renders a growth
+strip like the one above. `python -m morphovoxel.cleanup` previews disposable artifacts, and
+`--apply` deletes them.
 
-```sh
-.venv/bin/python -m morphovoxel.benchmark runs/<run>/checkpoints/latest.pt --output runs/<run>/benchmark.json
-```
-
-Add `--confirmation` to score the held-out confirmation seeds instead. Use them only for a final claim, never to choose between models.
-
-- `scripts/run_ablations.py` trains and scores the ablation study one run at a time, resuming where it stopped. It writes `runs/ABLATIONS/summary.md` with paired bootstrap confidence intervals and a count of dead seeds. For arms with dead seeds, it also compares only the cases where both trees survived. [reports/ablations.md](reports/ablations.md) is a snapshot of that summary.
-- `scripts/render_growth.py runs/<run> out.png` renders a growth strip like the one at the top of this page.
-- `scripts/run_architecture.py` compares architectures at the same budget on the weeping tree, all from `runs/ABL_specialist`: the published model, `gene_modulation`, a deepened `[64, 64]` network, `steer_style` (alone and with modulation), the v2 recipe, v2 with steering, modulation and the state clamp, and single changes on top of steering (gradient clip, pair weight, clamp, `fresh_fraction`) (`--arms` picks a subset). It writes `runs/ARCHITECTURE/summary.md` with paired intervals against the published model.
-- `scripts/run_v2.py` trains [`configs/tree_family_v2.yaml`](configs/tree_family_v2.yaml) once per tree family, then benchmarks each run. That config is the `pair_on` recipe plus six opt-in fixes aimed at the failing gates: a state penalty on every rollout step (`state_trajectory_weight`), base rehearsal across all fixed styles (`base_rehearsal_style_seeds`), an overgrowth loss relative to the target's size (`loss_weights.relative_volume`), a longer stretch on the final curriculum mix (`curriculum_hold_iterations`), pooled states that live long enough to reach the benchmark's 1,024 steps (`fresh_fraction: 0.0625`; at 0.25 every state was reseeded by about step 300), and a pair loss averaged only over pairs whose targets differ (`counterfactual_pair_mean: informative`). Its first run (weeping) was worse than `pair_on` on every measure, mostly because of the `fresh_fraction` change alone: fewer fresh seeds means less practice growing from one cell ([reports/architecture.md](reports/architecture.md)). On its own it cannot pass the occupancy gate, which needs a hard clamp in the model (`state_clamp`).
-
-## GPU guidance
-
-- **Preset sizing:** the full presets use FP32 at 16³. Family training uses batch 8. Regeneration and environment use batch 4 and cap the differentiable horizon at 96 steps, sized for a 6 GB RTX 4050 laptop GPU. Validation runs without gradients.
-- **Larger grids and memory errors:** at 24³, start at batch 1–2. On out-of-memory errors, reduce batch size first, then rollout and persistence lengths, then hidden channels or width.
-- **Run time:** the full chain takes several hours; plan for an overnight run.
-- **Apple GPUs:** training compiles the perception stencil, the step's elementwise tail and the losses with `torch.compile`, which makes a family run about 2.3× faster on Metal (about 90 instead of 210 ms per update at batch 8). The first run in a process spends a few seconds compiling. Validation, the benchmark and the viewer run without gradients and keep the eager kernels, so their results are unchanged. Set `MORPHOVOXEL_MPS_COMPILE=0` to turn compilation off. `MORPHOVOXEL_METAL_FUSED=1` also runs the network part of each training step in hand-written Metal kernels (opt-in; 1.39× faster per update at the website's size, 1.11× at 16 channels and [128, 128]; any error falls back to the standard path).
-- **CUDA:** install a CUDA PyTorch wheel from the [official selector](https://pytorch.org/get-started/locally/). Check it with `python -c "import torch; print(torch.cuda.is_available())"`.
-
-## Outputs
-
-Each `runs/<name>/` directory holds:
-- the exact config;
-- versioned checkpoints: `latest.pt`, `best.pt`, `basic_families.pt`;
-- loss logs: `logs.csv`, `metrics/per_step.csv`;
-- validation results: `metrics/persistence_validation.csv`, `metrics/retention_baseline.json`, `metrics/retention_validation.csv`, `metrics/live_transition_*.json`;
-- rollouts, targets and visualizations.
-
-`runs/` is ignored by git, so copy checkpoints separately between machines. Results worth keeping go in `reports/`.
-
-```sh
-.venv/bin/python -m morphovoxel.visualize --run-dir runs/<name>   # re-render growth.gif
-.venv/bin/python -m morphovoxel.cleanup                           # preview disposable caches and artifacts
-.venv/bin/python -m morphovoxel.cleanup --apply                   # delete them
-```
-
-Cleanup never touches `.venv`, `runs`, `variant_archive` or `graphify-out`.
-
-## Compatibility
-
-Tree targets are version 10 and genomes are schema version 2. Version 10 redraws the branching tree as a broadleaf with a rounded crown: steep forked limbs and lower side branches carrying leaf clusters over a bare lower trunk. The other families are byte-identical to version 9 (tested), and branching benchmarks from before version 10 are refused or re-scored. Version 9 spaces the conifer's tiers so the trunk shows between them and keeps the trunk inside the crown, and scales the tiers' minimum thickness with grids above 16^3; the other families are byte-identical to version 7 (tested). Version 8 was a development step of the same conifer whose 16^3 shape changed under one version number, so `scripts/export_web.py` and `scripts/run_ablations.py` refuse or re-score conifer benchmarks from before version 9 (branching's from before version 10, and the other families' from before version 5). Version 6 reshaped the conifer into a closed cone of whorls; the other families' targets are unchanged, but conifer scores in the Results above were measured against the version 5 conifer. Version 7 scales radii, and the base's height above the floor, with grids above 16^3 (size / 16), so a 32^3 tree keeps the 16^3 proportions instead of branches half as thick; targets up to 16^3 are byte-identical (tested at 16^3). Checkpoints trained on target versions 3–9 still load; resuming them rebuilds their pools and remeasures validation. Validation is version 3: its score is graded instead of being pinned to 0 by any state above the limit, and its regrowth check removes a share of the tree rather than of the grid. Older targets and genomes, and mismatched architectures, are rejected.
+Tree targets are version 10: the branching tree was redrawn as a rounded broadleaf, and the
+other families are byte-identical to version 9. Genomes are schema version 2. Older
+checkpoints still load, and their pools and validation are rebuilt on resume. Tools refuse
+or re-score benchmarks measured on an older version of a family's tree. The full version
+history is in [docs/architecture.md](docs/architecture.md).
 
 ## Further reading
 
-- [docs/architecture.md](docs/architecture.md): model boundary, curriculum, validation, archive and compatibility details.
-- Design references: [Growing Neural Cellular Automata](https://distill.pub/2020/growing-ca/), [Goal-Guided Neural Cellular Automata](https://arxiv.org/abs/2205.06806), [Neural Cellular Automata Manifold](https://openaccess.thecvf.com/content/CVPR2021/html/Hernandez_Neural_Cellular_Automata_Manifold_CVPR_2021_paper.html), [Growing 3D Artefacts and Functional Machines with Neural Cellular Automata](https://arxiv.org/abs/2103.08737).
+- [reports/architecture.md](reports/architecture.md): the website models, two networks per
+  tree, capacity and screening studies, the benchmark change, speed and accuracy ceilings,
+  and 32³ experiments.
+- [reports/ablations.md](reports/ablations.md): the ablations that chose the training recipe.
+- [docs/architecture.md](docs/architecture.md): the model boundary, curricula, validation,
+  archive and compatibility.
+- Background: [Growing Neural Cellular Automata](https://distill.pub/2020/growing-ca/),
+  [Goal-Guided Neural Cellular Automata](https://arxiv.org/abs/2205.06806),
+  [Neural Cellular Automata Manifold](https://openaccess.thecvf.com/content/CVPR2021/html/Hernandez_Neural_Cellular_Automata_Manifold_CVPR_2021_paper.html),
+  [Growing 3D Artefacts and Functional Machines with Neural Cellular Automata](https://arxiv.org/abs/2103.08737).
