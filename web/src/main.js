@@ -7,10 +7,10 @@ const $ = (id) => document.getElementById(id);
 const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)').matches;
 
 const FAMILIES = {
+  branching: ['Branching', 'Rounded, forked crown'],
   weeping: ['Weeping', 'Drooping branches'],
   conifer: ['Conifer', 'Narrow and pointed'],
   broad_canopy: ['Broad canopy', 'Wide, flat crown'],
-  branching: ['Branching', 'Forked limbs'],
 };
 const GENE_TEXT = {
   height: ['Height', 'How tall the tree grows.'],
@@ -45,7 +45,7 @@ const COMPUTE_KEY = 'morphovoxel.compute';
 
 const app = {
   manifest: null,
-  family: 'weeping',
+  family: 'branching',
   genes: {},
   style: 42,
   facing: 0, // degrees about the trunk; only steered models can turn
